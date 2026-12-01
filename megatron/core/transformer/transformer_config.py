@@ -1353,6 +1353,9 @@ class TransformerConfig(ModelParallelConfig):
     mhc_init_gating_factor: float = 0.01
     """Initial value of Gating Factor (alpha in paper)."""
 
+    hyper_connection_residual_mode: str = "sinkhorn"
+    """Residual mixing mode for HyperConnections: 'sinkhorn' (mHC) or 'identity' (iHC / N266)."""
+
     use_fused_mhc: bool = False
     """Use unified fused kernels for mHC operations.
 
@@ -2662,6 +2665,12 @@ class TransformerConfig(ModelParallelConfig):
                 "recompute_modules with selective recompute to reduce activation memory."
             )
 
+        if self.hyper_connection_residual_mode not in ("sinkhorn", "identity"):
+            raise ValueError(
+                f"hyper_connection_residual_mode must be 'sinkhorn' or 'identity', "
+                f"got {self.hyper_connection_residual_mode!r}"
+            )
+
         # Validation for use_fused_mhc
         if self.use_fused_mhc:
             if not self.enable_hyper_connections:
@@ -3133,13 +3142,14 @@ class TransformerConfig(ModelParallelConfig):
             ), "Bias in Moe is only supported when ETP==1"
 
         if self.moe_router_enable_expert_bias and self.moe_router_score_function not in (
+            "softmax",
             "sigmoid",
             "sqrtsoftplus",
         ):
             raise ValueError(
-                "Expert bias for aux-loss-free routing only supports 'sigmoid' and 'sqrtsoftplus' "
-                "score functions. Please set --moe-router-score-function to 'sigmoid' or "
-                "'sqrtsoftplus', or unset --moe-router-enable-expert-bias."
+                "Expert bias for aux-loss-free routing only supports 'softmax', 'sigmoid', and "
+                "'sqrtsoftplus' score functions. Please set --moe-router-score-function accordingly "
+                "or unset --moe-router-enable-expert-bias."
             )
 
         if self.moe_n_hash_layers > 0:
