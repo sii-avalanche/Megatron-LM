@@ -89,6 +89,7 @@ class FullyShardedDataParallel(_BaseDataParallel):
             # Other non-parallel modules
             "IdentityOp",
             "TopKRouter",
+            "HyperConnectionModule",
         },
     }
 

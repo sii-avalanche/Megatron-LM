@@ -817,9 +817,20 @@ def topk_routing_with_score_function(
     if score_function == "softmax":
         if use_pre_softmax:
             scores = torch.softmax(logits, dim=-1, dtype=torch.float32)
-            probs, top_indices = compute_topk(scores, topk, num_groups, group_topk)
+            if expert_bias is not None:
+                scores_for_routing = scores + expert_bias.float()
+                _, top_indices = compute_topk(scores_for_routing, topk, num_groups, group_topk)
+                scores = torch.gather(scores, dim=1, index=top_indices)
+                probs = scores / (scores.sum(dim=-1, keepdim=True) + 1e-20) if topk > 1 else scores
+            else:
+                probs, top_indices = compute_topk(scores, topk, num_groups, group_topk)
         else:
-            scores, top_indices = compute_topk(logits, topk, num_groups, group_topk)
+            if expert_bias is not None:
+                scores_for_routing = logits.float() + expert_bias.float()
+                _, top_indices = compute_topk(scores_for_routing, topk, num_groups, group_topk)
+                scores = torch.gather(logits, dim=1, index=top_indices)
+            else:
+                scores, top_indices = compute_topk(logits, topk, num_groups, group_topk)
             probs = torch.softmax(scores, dim=-1, dtype=torch.float32)
     elif score_function in ("sigmoid", "sqrtsoftplus"):
         if score_function == "sigmoid":

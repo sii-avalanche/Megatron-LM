@@ -144,6 +144,16 @@ def native_h_post_bda(
     return x_expanded + mixed
 
 
+@torch.compile
+def native_h_post_bda_identity(
+    original_residual: Tensor, h_post: Tensor, x: Tensor, bias: Optional[Tensor]
+) -> Tensor:
+    """Identity-mHC (iHC) post: residual + h_post * (x [+ bias]), accumulated in fp32."""
+    val = x.float() if bias is None else (x.float() + bias.float())
+    out = original_residual.float() + h_post.float().unsqueeze(-1) * val.unsqueeze(2)
+    return out.to(original_residual.dtype)
+
+
 # dynamic=True handles the hybrid mHC variable-shape path (was blanket-disabled)
 @torch.compile
 def native_proj_rms(x: Tensor, weight: Tensor, eps: float = 1e-6) -> Tuple[Tensor, Tensor]:
@@ -153,6 +163,14 @@ def native_proj_rms(x: Tensor, weight: Tensor, eps: float = 1e-6) -> Tuple[Tenso
     K = x.shape[-1]
     v = norm / math.sqrt(K) + eps
     r = 1.0 / v
+    return proj, r
+
+
+@torch.compile
+def native_proj_rms_identity(x: Tensor, weight: Tensor, eps: float = 1e-6) -> Tuple[Tensor, Tensor]:
+    """Identity-mHC (iHC) projection + RMS normalization matching DModel semantics."""
+    proj = torch.matmul(x, weight.t())
+    r = torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + eps)
     return proj, r
 
 
@@ -238,33 +256,39 @@ class HyperConnectionModule(MegatronModule):
         self.layer_number = layer_number
         self.n = config.num_residual_streams
         self.hidden_size = config.hidden_size
+        self.identity_residual = (
+            getattr(config, 'hyper_connection_residual_mode', 'sinkhorn') == 'identity'
+        )
         self.sinkhorn_iterations = config.mhc_sinkhorn_iterations
         self.sinkhorn_eps = _MHC_SINKHORN_EPS
         self.compute_h_eps = _MHC_COMPUTE_H_EPS
 
         # Projection weights for dynamic mappings
-        # Input: [s, b, n*C] -> Output: n^2 + 2n values per token
-        # - H_pre: n values
-        # - H_post: n values
-        # - H_res: n^2 values (before Sinkhorn projection)
+        # Sinkhorn mHC: Input [s, b, n*C] -> Output n^2 + 2n (H_pre: n, H_post: n, H_res: n^2)
+        # Identity iHC: Input [s, b, n*C] -> Output 2n (H_pre: n, H_post: n; H_res = I)
+        mapping_out_dim = 2 * self.n if self.identity_residual else self.n * self.n + 2 * self.n
         self.mapping_proj = nn.Linear(
-            self.n * self.hidden_size, self.n * self.n + 2 * self.n, bias=False
+            self.n * self.hidden_size, mapping_out_dim, bias=False
         )
 
         init_alpha = config.mhc_init_gating_factor
         # Learnable scaling factors (Eq. 5 in paper)
         self.alpha_pre = nn.Parameter(torch.full((1,), init_alpha))
         self.alpha_post = nn.Parameter(torch.full((1,), init_alpha))
-        self.alpha_res = nn.Parameter(torch.full((1,), init_alpha))
+        if self.identity_residual:
+            self.alpha_res = None
+        else:
+            self.alpha_res = nn.Parameter(torch.full((1,), init_alpha))
 
         # Static bias terms
-        self.bias = nn.Parameter(torch.zeros(self.n * self.n + 2 * self.n))
+        self.bias = nn.Parameter(torch.zeros(mapping_out_dim))
         mark_keep_in_fp32(self.mapping_proj.weight)
         mark_keep_in_fp32(self.alpha_pre)
         mark_keep_in_fp32(self.alpha_post)
-        mark_keep_in_fp32(self.alpha_res)
+        if self.alpha_res is not None:
+            mark_keep_in_fp32(self.alpha_res)
         mark_keep_in_fp32(self.bias)
-        self.norm_eps = 1e-6
+        self.norm_eps = getattr(config, 'layernorm_epsilon', 1e-6)
 
         # Choose implementation: unified fused kernels vs reference modules.
         # The fused public API selects the backend per operation internally.
@@ -275,8 +299,10 @@ class HyperConnectionModule(MegatronModule):
 
         # The fused path computes the projection and compute_h in one op, so
         # _projection_and_get_norm — and therefore _proj_rms_op — is only ever
-        # reached on the unfused path.
-        self._proj_rms_op = native_proj_rms
+        # reached on the unfused path (and on identity iHC).
+        self._proj_rms_op = (
+            native_proj_rms_identity if self.identity_residual else native_proj_rms
+        )
 
         if config.use_fused_mhc:
             from megatron.core.fusions.fused_mhc_kernels import (
@@ -292,13 +318,17 @@ class HyperConnectionModule(MegatronModule):
             self._sinkhorn_op = fused_sinkhorn
             self._h_aggregate_op = fused_h_aggregate
             self._h_aggregate_into_op = fused_h_aggregate_into
-            self._h_post_bda_op = fused_h_post_bda
-            self._proj_rms_compute_h_op = fused_proj_rms_compute_h
+            self._h_post_bda_op = (
+                None if self.identity_residual else fused_h_post_bda
+            )
+            self._proj_rms_compute_h_op = (
+                None if self.identity_residual else fused_proj_rms_compute_h
+            )
         else:
             self._sinkhorn_op = native_sinkhorn
             self._h_aggregate_op = native_h_aggregate
             self._h_aggregate_into_op = native_h_aggregate_into
-            self._h_post_bda_op = native_h_post_bda
+            self._h_post_bda_op = None if self.identity_residual else native_h_post_bda
             self._proj_rms_compute_h_op = None
 
         self._init_weights()
@@ -315,7 +345,8 @@ class HyperConnectionModule(MegatronModule):
             setattr(self.mapping_proj.weight, 'sequence_parallel', True)
             setattr(self.alpha_pre, 'sequence_parallel', True)
             setattr(self.alpha_post, 'sequence_parallel', True)
-            setattr(self.alpha_res, 'sequence_parallel', True)
+            if self.alpha_res is not None:
+                setattr(self.alpha_res, 'sequence_parallel', True)
             setattr(self.bias, 'sequence_parallel', True)
 
     def _projection_and_get_norm(self, x: Tensor) -> Tuple[Tensor, Tensor]:
@@ -336,19 +367,32 @@ class HyperConnectionModule(MegatronModule):
 
     # dynamic=True handles the hybrid mHC variable-shape path (was blanket-disabled)
     @torch.compile
-    def _compute_h(self, proj: Tensor, r: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+    def _compute_h(self, proj: Tensor, r: Tensor) -> Tuple[Tensor, Tensor, Optional[Tensor]]:
         """
         Compute h from projected hidden states and scaling factors.
 
         Args:
-            proj: [s, b, n^2 + 2n] - projected hidden states
+            proj: [s, b, n^2 + 2n] (or [s, b, 2n] for identity iHC) - projected hidden states
             r: [s, b, 1] - scaling factors
 
         Returns:
             h_pre: [s, b, n] - aggregation weights
             h_post: [s, b, n] - expansion weights
-            h_res: [s, b, n^2] - residual mixing logits
+            h_res: [s, b, n^2] - residual mixing logits (None for identity iHC)
         """
+        if self.identity_residual:
+            alpha_ = torch.cat(
+                [
+                    self.alpha_pre.expand(self.n),
+                    self.alpha_post.expand(self.n),
+                ],
+                dim=-1,
+            )
+            h = r * proj * alpha_ + self.bias
+            h_pre = h[..., : self.n].sigmoid() + self.compute_h_eps  # [s, b, n]
+            h_post = h[..., self.n : 2 * self.n].sigmoid() * 2
+            return h_pre, h_post, None
+
         alpha_ = torch.cat(
             [
                 self.alpha_pre.expand(self.n),
@@ -368,9 +412,9 @@ class HyperConnectionModule(MegatronModule):
         return h_pre, h_post, h_res
 
     @nvtx_decorator(message="HyperConnection::compute_mappings")
-    def compute_mappings(self, x: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+    def compute_mappings(self, x: Tensor) -> Tuple[Tensor, Tensor, Optional[Tensor]]:
         """
-        Compute mHC mappings from input hidden states.
+        Compute mHC / iHC mappings from input hidden states.
 
         Reference: Eq. (5) and (8) in mHC paper
 
@@ -380,7 +424,7 @@ class HyperConnectionModule(MegatronModule):
         Returns:
             h_pre: [s, b, n] - aggregation weights (sigmoid activated)
             h_post: [s, b, n] - expansion weights (2*sigmoid activated)
-            h_res: [s, b, n, n] - residual mixing matrix (doubly stochastic)
+            h_res: [s, b, n, n] - residual mixing matrix (doubly stochastic), or None for iHC
         """
         s, b, _ = x.shape
 
@@ -408,7 +452,13 @@ class HyperConnectionModule(MegatronModule):
                 proj, r = self._projection_and_get_norm(x)
             with torch.cuda.nvtx.range("HyperConnection::compute_h"):
                 h_pre, h_post, h_res = self._compute_h(proj, r)
-            h_res = h_res.view(s, b, self.n, self.n)
+            if h_res is not None:
+                h_res = h_res.view(s, b, self.n, self.n)
+
+        if self.identity_residual:
+            # Keep h_pre / h_post in activation dtype for aggregate; post accumulates in fp32.
+            dtype = x.dtype
+            return h_pre.to(dtype), h_post, None
 
         h_res = self._sinkhorn_op(
             h_res, self.sinkhorn_iterations, self.sinkhorn_eps
@@ -524,16 +574,19 @@ class HyperConnectionModule(MegatronModule):
 
     # dynamic=True handles the hybrid mHC variable-shape path (was blanket-disabled)
     @torch.compile
-    def apply_h_res(self, h_res: Tensor, residual: Tensor) -> Tensor:
+    def apply_h_res(self, h_res: Optional[Tensor], residual: Tensor) -> Tensor:
         """
         Apply H_res to residual using H_res weights.
 
-        Computes: H_res.T @ residual
+        Computes: H_res.T @ residual (or returns residual unchanged for identity iHC).
 
         Args:
-            h_res: [s, b, n, n] - residual mixing matrix
+            h_res: [s, b, n, n] - residual mixing matrix, or None for identity iHC
             residual: [s, b, n*C] - n-stream hidden states
         """
+        if self.identity_residual or h_res is None:
+            return residual
+
         s, b, _ = residual.shape
         n = self.n
         C = self.hidden_size
@@ -805,7 +858,10 @@ class HyperConnectionModule(MegatronModule):
             n = self.n
             C = self.hidden_size
             orig_reshaped = original_residual.view(s, b, n, C)
-            output = self._h_post_bda_op(h_res, orig_reshaped, h_post, x, bias)
+            if self.identity_residual or h_res is None:
+                output = native_h_post_bda_identity(orig_reshaped, h_post, x, bias)
+            else:
+                output = self._h_post_bda_op(h_res, orig_reshaped, h_post, x, bias)
             return output.view(s, b, n * C)
 
         from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
@@ -813,8 +869,9 @@ class HyperConnectionModule(MegatronModule):
         with torch.cuda.nvtx.range("HyperConnection::apply_h_res"):
             mixed = self.apply_h_res(h_res, original_residual)
         with torch.cuda.nvtx.range("HyperConnection::apply_h_post"):
-            x_expanded = self._apply_h_post(x, h_post)
-            bias_expanded = self._apply_h_post(bias, h_post) if bias is not None else None
+            h_post_cast = h_post.to(x.dtype)
+            x_expanded = self._apply_h_post(x, h_post_cast)
+            bias_expanded = self._apply_h_post(bias, h_post_cast) if bias is not None else None
         bda_func = get_bias_dropout_add(training, fused)
         with torch.cuda.nvtx.range("HyperConnection::bda"):
             output = bda_func((x_expanded, bias_expanded), mixed, dropout_prob)
@@ -861,18 +918,38 @@ class HyperConnectionModule(MegatronModule):
 
         # Fast path: no dropout — use fused/reference h_post_bda kernel (same as _native)
         if dropout_prob == 0.0 or not training:
+            if self.identity_residual or h_res is None:
 
-            def _fused_wrapper(h_res, original_residual, h_post, x, *optional_bias):
-                s, b, _ = original_residual.shape
-                orig_reshaped = original_residual.view(s, b, n, C)
-                b_arg = optional_bias[0] if optional_bias else None
-                return self._h_post_bda_op(h_res, orig_reshaped, h_post, x, b_arg).view(s, b, n * C)
+                def _fused_identity_wrapper(original_residual, h_post, x, *optional_bias):
+                    s, b, _ = original_residual.shape
+                    orig_reshaped = original_residual.view(s, b, n, C)
+                    b_arg = optional_bias[0] if optional_bias else None
+                    return native_h_post_bda_identity(orig_reshaped, h_post, x, b_arg).view(
+                        s, b, n * C
+                    )
 
-            ckpt = CheckpointWithoutOutput(ckpt_manager=manager)
-            if bias is not None:
-                output = ckpt.checkpoint(_fused_wrapper, h_res, original_residual, h_post, x, bias)
+                ckpt = CheckpointWithoutOutput(ckpt_manager=manager)
+                if bias is not None:
+                    output = ckpt.checkpoint(
+                        _fused_identity_wrapper, original_residual, h_post, x, bias
+                    )
+                else:
+                    output = ckpt.checkpoint(_fused_identity_wrapper, original_residual, h_post, x)
             else:
-                output = ckpt.checkpoint(_fused_wrapper, h_res, original_residual, h_post, x)
+
+                def _fused_wrapper(h_res, original_residual, h_post, x, *optional_bias):
+                    s, b, _ = original_residual.shape
+                    orig_reshaped = original_residual.view(s, b, n, C)
+                    b_arg = optional_bias[0] if optional_bias else None
+                    return self._h_post_bda_op(h_res, orig_reshaped, h_post, x, b_arg).view(
+                        s, b, n * C
+                    )
+
+                ckpt = CheckpointWithoutOutput(ckpt_manager=manager)
+                if bias is not None:
+                    output = ckpt.checkpoint(_fused_wrapper, h_res, original_residual, h_post, x, bias)
+                else:
+                    output = ckpt.checkpoint(_fused_wrapper, h_res, original_residual, h_post, x)
 
         # Slow path: dropout required — fused kernel does not support dropout,
         # fall back to sequential apply_h_res + apply_h_post + bda
@@ -882,24 +959,49 @@ class HyperConnectionModule(MegatronModule):
             bda_func = get_bias_dropout_add(training, fused)
             has_bias = bias is not None
 
-            def _native_wrapper(h_res, original_residual, h_post, x, *optional_bias):
-                with torch.cuda.nvtx.range("HyperConnection::apply_h_res"):
-                    mixed = self.apply_h_res(h_res, original_residual)
-                with torch.cuda.nvtx.range("HyperConnection::apply_h_post"):
-                    x_expanded = self._apply_h_post(x, h_post)
-                    if has_bias:
-                        bias_expanded = self._apply_h_post(optional_bias[0], h_post)
-                    else:
-                        bias_expanded = None
-                with torch.cuda.nvtx.range("HyperConnection::bda"):
-                    output = bda_func((x_expanded, bias_expanded), mixed, dropout_prob)
-                return output
+            if self.identity_residual or h_res is None:
 
-            ckpt = CheckpointWithoutOutput(ckpt_manager=manager)
-            if has_bias:
-                output = ckpt.checkpoint(_native_wrapper, h_res, original_residual, h_post, x, bias)
+                def _native_identity_wrapper(original_residual, h_post, x, *optional_bias):
+                    with torch.cuda.nvtx.range("HyperConnection::apply_h_post"):
+                        h_post_cast = h_post.to(x.dtype)
+                        x_expanded = self._apply_h_post(x, h_post_cast)
+                        if has_bias:
+                            bias_expanded = self._apply_h_post(optional_bias[0], h_post_cast)
+                        else:
+                            bias_expanded = None
+                    with torch.cuda.nvtx.range("HyperConnection::bda"):
+                        output = bda_func((x_expanded, bias_expanded), original_residual, dropout_prob)
+                    return output
+
+                ckpt = CheckpointWithoutOutput(ckpt_manager=manager)
+                if has_bias:
+                    output = ckpt.checkpoint(
+                        _native_identity_wrapper, original_residual, h_post, x, bias
+                    )
+                else:
+                    output = ckpt.checkpoint(
+                        _native_identity_wrapper, original_residual, h_post, x
+                    )
             else:
-                output = ckpt.checkpoint(_native_wrapper, h_res, original_residual, h_post, x)
+
+                def _native_wrapper(h_res, original_residual, h_post, x, *optional_bias):
+                    with torch.cuda.nvtx.range("HyperConnection::apply_h_res"):
+                        mixed = self.apply_h_res(h_res, original_residual)
+                    with torch.cuda.nvtx.range("HyperConnection::apply_h_post"):
+                        x_expanded = self._apply_h_post(x, h_post)
+                        if has_bias:
+                            bias_expanded = self._apply_h_post(optional_bias[0], h_post)
+                        else:
+                            bias_expanded = None
+                    with torch.cuda.nvtx.range("HyperConnection::bda"):
+                        output = bda_func((x_expanded, bias_expanded), mixed, dropout_prob)
+                    return output
+
+                ckpt = CheckpointWithoutOutput(ckpt_manager=manager)
+                if has_bias:
+                    output = ckpt.checkpoint(_native_wrapper, h_res, original_residual, h_post, x, bias)
+                else:
+                    output = ckpt.checkpoint(_native_wrapper, h_res, original_residual, h_post, x)
 
         return output
 
