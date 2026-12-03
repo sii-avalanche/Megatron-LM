@@ -38,7 +38,25 @@ except ImportError:
 try:
     from fast_hadamard_transform import hadamard_transform
 except ImportError:
-    hadamard_transform = None
+    _HADAMARD_CACHE: dict[tuple[int, float, torch.device, torch.dtype], torch.Tensor] = {}
+
+    def _get_scaled_hadamard_matrix(
+        dim: int, scale: float, device: torch.device, dtype: torch.dtype
+    ) -> torch.Tensor:
+        key = (dim, float(scale), device, dtype)
+        mat = _HADAMARD_CACHE.get(key)
+        if mat is None:
+            assert dim > 0 and (dim & (dim - 1)) == 0, f"Hadamard dim must be power of 2, got {dim}"
+            h = torch.ones((1, 1), dtype=torch.float32, device=device)
+            while h.size(0) < dim:
+                h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+            mat = (h * float(scale)).to(dtype=dtype)
+            _HADAMARD_CACHE[key] = mat
+        return mat
+
+    def hadamard_transform(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
+        h = _get_scaled_hadamard_matrix(x.size(-1), scale, x.device, x.dtype)
+        return torch.matmul(x, h)
 
 
 def is_dsa_skip_topk_layer(layer_number: int, skip_topk_offset: int, topk_freq: int) -> bool:

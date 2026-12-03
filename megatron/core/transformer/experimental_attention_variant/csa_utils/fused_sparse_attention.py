@@ -22,6 +22,7 @@ Public API (same shape as the old ``dsa_kernels`` package):
 
 from __future__ import annotations
 
+import inspect
 import logging
 import warnings
 from dataclasses import dataclass
@@ -815,15 +816,24 @@ def _csa_fwd_flash_mla(
     indices = topk_idxs.unsqueeze(1)  # (total_S_q, 1, TopK_padded) h_kv=1
 
     with torch.cuda.nvtx.range("flash_mla_sparse_fwd"):
+        fwd_kwargs = {
+            "d_v": d_v,
+            "attn_sink": attn_sink,
+            "topk_length": topk_length,
+        }
+        if indexer_topk > 0:
+            fwd_kwargs["indexer_topk"] = indexer_topk
+        if (
+            torch.cuda.get_device_capability()[0] < 10
+            and "use_legacy" in inspect.signature(_flash_mla_sparse_fwd).parameters
+        ):
+            fwd_kwargs["use_legacy"] = True
         res = _flash_mla_sparse_fwd(
             q,
             kv_3d,
             indices,
             softmax_scale,
-            d_v=d_v,
-            attn_sink=attn_sink,
-            topk_length=topk_length,
-            indexer_topk=indexer_topk,
+            **fwd_kwargs,
         )
         if indexer_topk > 0:
             out, _max_logits, lse, lse_indexer = res
