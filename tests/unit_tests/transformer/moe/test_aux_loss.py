@@ -268,8 +268,9 @@ class TestRouterAuxLoss:
         new_transformer_config = dataclasses.replace(self.default_transformer_config, **kwargs)
 
         # Create the router with the updated config
-        router = TopKRouter(config=new_transformer_config, pg_collection=pg_collection)
-        router.set_layer_number(0)
+        router = TopKRouter(
+            config=new_transformer_config, pg_collection=pg_collection, layer_number=0
+        )
         return router
 
     def teardown_method(self, method):
@@ -634,6 +635,69 @@ class TestRouterAuxLoss:
             assert aux_loss.item() == 1, f"{aux_loss_type}: {aux_loss.item()}"
             clear_aux_losses_tracker()
 
+    @pytest.mark.internal
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_seq_aux_loss_flattened_packed_sequences(self):
+        """Test that TransformerLayer reshapes flattened packed sequences for MoE.
+
+        When inter-document masking flattens MBS > 1 into [mbs*S, 1, H],
+        TransformerLayer._maybe_reshape_for_moe should restore [S, mbs, H] so
+        the router computes seq_aux_loss per sample. This test runs a forward
+        pass through a real TransformerLayer with an MoE MLP and verifies that passing
+        packed_seq_params with the flattened input produces the same
+        seq_load_balancing_loss as the un-flattened input.
+        """
+        from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_submodules
+        from megatron.core.packed_seq_params import PackedSeqParams
+        from megatron.core.transformer.transformer_layer import TransformerLayer
+
+        seq_len = 128
+        batch_size = 4
+        hidden_size = 12
+
+        transformer_config = TransformerConfig(
+            num_layers=1,
+            hidden_size=hidden_size,
+            num_attention_heads=4,
+            num_moe_experts=32,
+            use_cpu_initialization=True,
+            moe_router_load_balancing_type="seq_aux_loss",
+            moe_router_topk=2,
+            moe_aux_loss_coeff=1.0,
+            moe_ffn_hidden_size=64,
+            add_bias_linear=False,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            hidden_dropout=0.0,
+        )
+        submodules = get_gpt_layer_local_submodules(num_experts=32, moe_grouped_gemm=False)
+        layer = TransformerLayer(transformer_config, submodules).cuda().bfloat16()
+        assert layer.is_moe_layer
+
+        hidden_states = torch.randn(
+            (seq_len, batch_size, hidden_size), device=torch.device("cuda"), dtype=torch.bfloat16
+        )
+
+        def _get_seq_aux_loss(hidden_states, packed_seq_params=None):
+            clear_aux_losses_tracker()
+            layer._forward_mlp(hidden_states, packed_seq_params=packed_seq_params)
+            return get_moe_layer_wise_logging_tracker()["seq_load_balancing_loss"]["values"][0]
+
+        # Baseline: forward with the original [seq_len, mbs, H] shape.
+        loss_baseline = _get_seq_aux_loss(hidden_states)
+
+        # Flatten to [mbs*seq_len, 1, H] the same way the dataloader does.
+        flattened = hidden_states.transpose(0, 1).reshape(batch_size * seq_len, 1, -1)
+
+        # With packed_seq_params, _maybe_reshape_for_moe restores [S, mbs, H]
+        # before the router, recovering the correct per-sample loss.
+        packed_seq_params = PackedSeqParams(tokens_per_sample=seq_len)
+        loss_with_implicit_reshape = _get_seq_aux_loss(
+            flattened, packed_seq_params=packed_seq_params
+        )
+
+        torch.testing.assert_close(loss_with_implicit_reshape, loss_baseline)
+
 
 class TestPaddingMaskAuxLoss:
     """Test padding mask support in various aux loss types."""
@@ -682,8 +746,9 @@ class TestPaddingMaskAuxLoss:
         """Create a new router with updated configuration."""
         pg_collection = get_default_pg_collection()
         new_transformer_config = dataclasses.replace(self.default_transformer_config, **kwargs)
-        router = TopKRouter(config=new_transformer_config, pg_collection=pg_collection)
-        router.set_layer_number(0)
+        router = TopKRouter(
+            config=new_transformer_config, pg_collection=pg_collection, layer_number=0
+        )
         return router
 
     @pytest.mark.internal

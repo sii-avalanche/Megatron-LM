@@ -1,4 +1,4 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """General utilities."""
 import json
@@ -15,7 +15,7 @@ import torch
 from megatron.core._rank_utils import safe_get_rank as _safe_get_rank
 from megatron.core._slurm_utils import resolve_slurm_local_rank
 from megatron.core.dist_checkpointing.strategies.nvrx import has_nvrx_async_support
-from megatron.core.msc_utils import open_file
+from megatron.core.msc_utils import MultiStorageClientFeature, open_file
 
 try:
     from transformer_engine.pytorch.optimizers import multi_tensor_applier, multi_tensor_l2norm
@@ -40,6 +40,7 @@ from megatron.core.datasets.utils import get_blend_from_list
 from megatron.core.tensor_parallel import param_is_not_tensor_parallel_duplicate
 from megatron.core.transformer.module import param_is_not_shared
 from megatron.core.utils import (
+    get_batch_on_this_cp_rank,
     get_data_parallel_group_if_dtensor,
     get_pg_rank,
     to_local_if_dtensor,
@@ -150,7 +151,7 @@ def calc_params_l2_norm(model, force_create_fp32_copy=False):
     torch.distributed.all_reduce(
         sharded_norm_2,
         op=torch.distributed.ReduceOp.SUM,
-        group=mpu.get_data_parallel_group(with_context_parallel=True)
+        group=mpu.get_data_parallel_group(with_context_parallel=True),
     )
     norm_2 += sharded_norm_2
 
@@ -211,24 +212,22 @@ def calc_dtensor_params_l2_norm(params):
             norm = torch.zeros((1,), dtype=torch.float32, device='cuda')
         else:
             norm, _ = multi_tensor_applier(
-                multi_tensor_l2norm, dummy_overflow_buf, [local_tensors], False  # no per-parameter norm.
+                multi_tensor_l2norm,
+                dummy_overflow_buf,
+                [local_tensors],
+                False,  # no per-parameter norm.
             )
         norm_2 = norm * norm
         for pg, placement in zip(
-            dtensor_spec.device_mesh.get_all_groups(),
-            dtensor_spec.placements,
+            dtensor_spec.device_mesh.get_all_groups(), dtensor_spec.placements
         ):
             if placement.is_shard():
-                torch.distributed.all_reduce(
-                    norm_2, op=torch.distributed.ReduceOp.SUM, group=pg
-                )
+                torch.distributed.all_reduce(norm_2, op=torch.distributed.ReduceOp.SUM, group=pg)
             elif placement.is_replicate():
                 # Replicated parameters are already summed across all ranks.
                 pass
             else:
-                raise RuntimeError(
-                    f"Unsupported placement {placement} for Megatron FSDP."
-                )
+                raise RuntimeError(f"Unsupported placement {placement} for Megatron FSDP.")
         total_norm_2 += norm_2
 
     return total_norm_2.item() ** 0.5
@@ -355,13 +354,15 @@ def check_adlr_autoresume_termination(iteration, model, optimizer, opt_param_sch
         sys.exit(0)
 
 
-def get_ltor_masks_and_position_ids(data,
-                                    eod_token,
-                                    pad_token,
-                                    reset_position_ids,
-                                    reset_attention_mask,
-                                    eod_mask_loss,
-                                    pad_mask_loss):
+def get_ltor_masks_and_position_ids(
+    data,
+    eod_token,
+    pad_token,
+    reset_position_ids,
+    reset_attention_mask,
+    eod_mask_loss,
+    pad_mask_loss,
+):
     """Build masks and position id for left to right model."""
 
     # Extract batch size and sequence length.
@@ -395,7 +396,9 @@ def get_ltor_masks_and_position_ids(data,
         for b in range(micro_batch_size):
 
             # Find indecies where EOD token is.
-            eod_index = position_ids[b, data[b] == eod_token] & position_ids[b, data[b] == pad_token]
+            eod_index = (
+                position_ids[b, data[b] == eod_token] & position_ids[b, data[b] == pad_token]
+            )
             # Detach indecies from positions if going to modify positions.
             if reset_position_ids:
                 eod_index = eod_index.clone()
@@ -469,10 +472,9 @@ def is_first_or_last_pipeline_stage(vp_stage):
     ignore_virtual = True
     if vp_stage is not None:
         ignore_virtual = False
-    return (
-        mpu.is_pipeline_first_stage(ignore_virtual=ignore_virtual, vp_stage=vp_stage)
-        or mpu.is_pipeline_last_stage(ignore_virtual=ignore_virtual, vp_stage=vp_stage)
-    )
+    return mpu.is_pipeline_first_stage(
+        ignore_virtual=ignore_virtual, vp_stage=vp_stage
+    ) or mpu.is_pipeline_last_stage(ignore_virtual=ignore_virtual, vp_stage=vp_stage)
 
 
 def get_device_arch_version():
@@ -528,6 +530,239 @@ def get_blend_and_blend_per_split(args):
     return blend, blend_per_split
 
 
+def get_batch_on_this_tp_rank(
+    data_iterator, mtp_on_this_rank: bool = False, needs_padding_mask: bool = False
+):
+
+    args = get_args()
+    # Optional input structure must be identical across TP ranks and remain
+    # static during full-iteration CUDA Graph capture.
+
+    def _broadcast(item):
+        if item is not None:
+            torch.distributed.broadcast(
+                item,
+                mpu.get_tensor_model_parallel_src_rank(),
+                group=mpu.get_tensor_model_parallel_group(),
+            )
+
+    if mpu.get_tensor_model_parallel_rank() == 0:
+
+        assert data_iterator is not None
+        data = next(data_iterator)
+        batch = {
+            'tokens': data["tokens"].cuda(non_blocking=True),
+            'labels': data["labels"].cuda(non_blocking=True),
+            'loss_mask': data["loss_mask"].cuda(non_blocking=True),
+            'attention_mask': (
+                None
+                if "attention_mask" not in data
+                else data["attention_mask"].cuda(non_blocking=True)
+            ),
+            'padding_mask': (
+                data["padding_mask"].cuda(non_blocking=True) if needs_padding_mask else None
+            ),
+            'position_ids': data["position_ids"].cuda(non_blocking=True),
+            'cu_seqlens': (
+                None if "cu_seqlens" not in data else data["cu_seqlens"].cuda(non_blocking=True)
+            ),
+            'max_seqlen': (
+                None if "max_seqlen" not in data else data["max_seqlen"].cuda(non_blocking=True)
+            ),
+            'local_cp_size': (
+                None
+                if "local_cp_size" not in data
+                else data["local_cp_size"].cuda(non_blocking=True)
+            ),
+        }
+
+        def _broadcast_cu_seqlens(cu_seqlens):
+            if getattr(args, 'cuda_graph_impl', 'none') == 'full_iteration':
+                assert (
+                    cu_seqlens is None
+                ), "cu_seqlens is not supported with cuda_graph_impl=full_iteration"
+                return
+            dev = torch.cuda.current_device()
+            n = 0 if cu_seqlens is None else int(cu_seqlens.numel())
+            n_tensor = torch.empty(1, dtype=torch.int64, device=dev).fill_(n)
+            _broadcast(n_tensor)
+
+            if n == 0:
+                buf = torch.empty(0, dtype=torch.int32, device=dev)
+            else:
+                assert isinstance(cu_seqlens, torch.Tensor)
+                assert cu_seqlens.dtype == torch.int32
+                assert cu_seqlens.shape[0] == 1, "micro-batch-size must be 1 for packing"
+                buf = cu_seqlens.to(device=dev, non_blocking=True).contiguous()
+            _broadcast(buf)
+
+        if args.dynamic_context_parallel:
+            seq_len = torch.tensor(
+                batch['tokens'].shape[0], dtype=torch.int32, device=torch.cuda.current_device()
+            )
+            _broadcast(seq_len)
+
+        if args.pipeline_model_parallel_size == 1 or mtp_on_this_rank:
+            _broadcast(batch['tokens'])
+            _broadcast(batch['labels'])
+            _broadcast(batch['loss_mask'])
+            _broadcast(batch['padding_mask'])
+            _broadcast(batch['attention_mask'])
+            _broadcast(batch['position_ids'])
+            _broadcast_cu_seqlens(batch['cu_seqlens'])
+            _broadcast(batch['max_seqlen'])
+            _broadcast(batch['local_cp_size'])
+
+        elif mpu.is_pipeline_first_stage():
+            _broadcast(batch['tokens'])
+            _broadcast(batch['padding_mask'])
+            _broadcast(batch['attention_mask'])
+            _broadcast(batch['position_ids'])
+            _broadcast_cu_seqlens(batch['cu_seqlens'])
+            _broadcast(batch['max_seqlen'])
+
+        elif mpu.is_pipeline_last_stage():
+            # Multi-Token Prediction (MTP) layers need tokens and position_ids to calculate embedding.
+            # Currently the Multi-Token Prediction (MTP) layers is fixed on the last stage, so we need
+            # to broadcast tokens and position_ids to all of the tensor parallel ranks on the last stage.
+            _broadcast(batch['labels'])
+            _broadcast(batch['loss_mask'])
+            _broadcast(batch['padding_mask'])
+            _broadcast(batch['attention_mask'])
+
+        else:
+            # SBHD validation needs physical padding metadata on intermediate
+            # stages because those stages may also contain MoE layers.
+            _broadcast(batch['padding_mask'])
+            batch['tokens'] = None
+            batch['labels'] = None
+            batch['loss_mask'] = None
+            batch['attention_mask'] = None
+            batch['position_ids'] = None
+            batch['cu_seqlens'] = None
+            batch['max_seqlen'] = None
+            batch['local_cp_size'] = None
+
+    else:
+        if args.dynamic_context_parallel:
+            seq_len = torch.tensor(0, dtype=torch.int32, device=torch.cuda.current_device())
+            _broadcast(seq_len)
+            shape = seq_len.item()
+        else:
+            shape = (args.micro_batch_size, args.seq_length)
+
+        tokens = torch.empty(shape, dtype=torch.int64, device=torch.cuda.current_device())
+        labels = torch.empty(shape, dtype=torch.int64, device=torch.cuda.current_device())
+        loss_mask = torch.empty(shape, dtype=torch.float32, device=torch.cuda.current_device())
+        padding_mask = (
+            torch.empty(shape, dtype=torch.bool, device=torch.cuda.current_device())
+            if needs_padding_mask
+            else None
+        )
+        if args.create_attention_mask_in_dataloader:
+            shape_attention_mask = (
+                (args.micro_batch_size, 1, args.seq_length, args.seq_length)
+                if not args.dynamic_context_parallel
+                else (1, 1, shape[0], shape[0])
+            )
+            attention_mask = torch.empty(
+                shape_attention_mask, dtype=torch.bool, device=torch.cuda.current_device()
+            )
+        else:
+            attention_mask = None
+        position_ids = torch.empty(shape, dtype=torch.int64, device=torch.cuda.current_device())
+        cu_seqlens = None
+        if args.dynamic_context_parallel or args.sft:
+            max_seqlen = torch.empty(1, dtype=torch.int32, device=torch.cuda.current_device())
+        else:
+            max_seqlen = None
+
+        local_cp_size = (
+            torch.empty(1, dtype=torch.int32, device=torch.cuda.current_device())
+            if args.dynamic_context_parallel
+            else None
+        )
+
+        def _broadcast_cu_seqlens():
+            if getattr(args, 'cuda_graph_impl', 'none') == 'full_iteration':
+                return None
+            dev = torch.cuda.current_device()
+
+            n = torch.empty((), dtype=torch.int64, device=dev)
+            _broadcast(n)
+            n = int(n.item())
+
+            if n == 0:
+                cu_seqlens = torch.empty(0, dtype=torch.int32, device=dev)
+            else:
+                cu_seqlens = torch.empty((args.micro_batch_size, n), dtype=torch.int32, device=dev)
+            _broadcast(cu_seqlens)
+
+            return cu_seqlens if n > 0 else None
+
+        if args.pipeline_model_parallel_size == 1 or mtp_on_this_rank:
+            _broadcast(tokens)
+            _broadcast(labels)
+            _broadcast(loss_mask)
+            _broadcast(padding_mask)
+            _broadcast(attention_mask)
+            _broadcast(position_ids)
+            cu_seqlens = _broadcast_cu_seqlens()
+            _broadcast(max_seqlen)
+            _broadcast(local_cp_size)
+
+        elif mpu.is_pipeline_first_stage():
+            labels = None
+            loss_mask = None
+
+            _broadcast(tokens)
+            _broadcast(padding_mask)
+            _broadcast(attention_mask)
+            _broadcast(position_ids)
+            cu_seqlens = _broadcast_cu_seqlens()
+            _broadcast(max_seqlen)
+
+        elif mpu.is_pipeline_last_stage():
+            # Multi-Token Prediction (MTP) layers need tokens and position_ids to calculate embedding.
+            # Currently the Multi-Token Prediction (MTP) layers is fixed on the last stage, so we need
+            # to broadcast tokens and position_ids to all of the tensor parallel ranks on the last stage.
+            tokens = None
+            position_ids = None
+            cu_seqlens = None
+            max_seqlen = None
+
+            _broadcast(labels)
+            _broadcast(loss_mask)
+            _broadcast(padding_mask)
+            _broadcast(attention_mask)
+
+        else:
+            tokens = None
+            labels = None
+            loss_mask = None
+            attention_mask = None
+            position_ids = None
+            cu_seqlens = None
+            max_seqlen = None
+            local_cp_size = None
+
+            _broadcast(padding_mask)
+
+        batch = {
+            'tokens': tokens,
+            'labels': labels,
+            'loss_mask': loss_mask,
+            'padding_mask': padding_mask,
+            'attention_mask': attention_mask,
+            'position_ids': position_ids,
+            'cu_seqlens': cu_seqlens,
+            'max_seqlen': max_seqlen,
+            'local_cp_size': local_cp_size,
+        }
+
+    return batch
+
+
 def update_use_dist_ckpt(args):
     args.use_dist_ckpt = args.ckpt_format != "torch"
 
@@ -540,7 +775,7 @@ def to_empty_if_meta_device(module: torch.nn.Module, *, device: torch.device, re
     accidently overwrite buffers with precomputed values during construction. Given the
     goal is to only materialize those tensors on meta device, this function checks the
     device first and only move the tensor to the destination if it is not on meta device.
-   
+
     Args:
         module: The target module to apply this transformation.
         device: The desired device of the parameters
@@ -555,9 +790,7 @@ def to_empty_if_meta_device(module: torch.nn.Module, *, device: torch.device, re
         else:
             return tensor.to(device)
 
-    return module._apply(
-        lambda t: _empty_like_if_meta(t, device=device), recurse=recurse
-    )
+    return module._apply(lambda t: _empty_like_if_meta(t, device=device), recurse=recurse)
 
 
 def get_nvtx_range():
@@ -572,7 +805,7 @@ def get_nvtx_range():
         time: If True, also track with Megatron timers (default: False)
         log_level: Timer log level (0=always, 1=default, 2=verbose). Default: 1
     """
-    from megatron.core.utils import nvtx_range_pop, nvtx_range_push
+    from megatron.core.utils import nvtx_range as core_nvtx_range
 
     @contextmanager
     def nvtx_range(msg, time=False, log_level=1):
@@ -580,10 +813,9 @@ def get_nvtx_range():
             timers = get_timers()
             timers(msg, log_level=log_level).start()
         try:
-            nvtx_range_push(msg)
-            yield
+            with core_nvtx_range(msg):
+                yield
         finally:
-            nvtx_range_pop(msg)
             if time:
                 timers(msg, log_level=log_level).stop()
 
@@ -594,6 +826,7 @@ def has_nvrx_installed():
     """Checks if nvidia-resiliency-ext is installed."""
     try:
         import nvidia_resiliency_ext
+
         return True
     except (ImportError, ModuleNotFoundError):
         return False
@@ -622,5 +855,7 @@ def get_local_rank_preinit() -> int:
     if slurm_local_rank is not None:
         return slurm_local_rank
 
-    warnings.warn("Could not determine local rank from LOCAL_RANK or SLURM_LOCALID. Defaulting to local rank 0.")
+    warnings.warn(
+        "Could not determine local rank from LOCAL_RANK or SLURM_LOCALID. Defaulting to local rank 0."
+    )
     return 0

@@ -370,8 +370,11 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         if not self.param_update_in_fp32:
             return
         for param, v in self.state.items():
-            fp32_param = self.param_to_fp32_param[param]
-            fp32_param.data.copy_(v["master_param"])
+            # Native FP32 params do not need a separate master parameter and are
+            # intentionally absent from param_to_fp32_param.
+            fp32_param = self.param_to_fp32_param.get(param)
+            if fp32_param is not None:
+                fp32_param.data.copy_(v["master_param"])
 
     def update_fp32_param_by_new_param(self):
         """
@@ -379,6 +382,12 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         """
         for param, fp32_param in self.param_to_fp32_param.items():
             fp32_param.data.copy_(param)
+        # A param that is already fp32 gets no entry above, so its offloaded copy -- taken
+        # when this optimizer was built -- is never refreshed. Weights loaded afterwards
+        # would then be overwritten by that snapshot on the first step.
+        for param, cpu_copy in self.gpu_params_map_cpu_copy.items():
+            if param not in self.param_to_fp32_param:
+                cpu_copy.data.copy_(param)
 
     def _register_load_state_dict_hooks(self):
         def pre_load_state_dict_hook(self, state_dict):

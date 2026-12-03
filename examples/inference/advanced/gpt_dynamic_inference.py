@@ -11,9 +11,10 @@ import warnings
 from collections import defaultdict
 from typing import Dict, List, Optional
 
-from megatron.training.arguments import parse_and_validate_args
 import torch
 from tqdm import tqdm
+
+from megatron.training.arguments import parse_and_validate_args
 
 sys.path.append(
     os.path.abspath(os.path.join(os.path.dirname(__file__), os.path.pardir, os.path.pardir))
@@ -241,7 +242,10 @@ def run_inference(
 
                 # Suspend.
                 if attempted_step_count % args.suspend_resume_interval == 0:
-                    print("**** step %d/%d ... suspend." % (engine.context.step_count, attempted_step_count))
+                    print(
+                        "**** step %d/%d ... suspend."
+                        % (engine.context.step_count, attempted_step_count)
+                    )
                     engine.suspend()
 
                 # Resume, 0+ attempted steps later.
@@ -251,7 +255,10 @@ def run_inference(
                     % args.suspend_resume_interval
                     == 0
                 ):
-                    print("**** step %d/%d ... resume." % (engine.context.step_count, attempted_step_count))
+                    print(
+                        "**** step %d/%d ... resume."
+                        % (engine.context.step_count, attempted_step_count)
+                    )
                     engine.resume()
 
             # If engine suspended, continue to next iter.

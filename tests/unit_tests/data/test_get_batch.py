@@ -2,19 +2,24 @@
 
 import os
 import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
+import pretrain_gpt
+import pretrain_hybrid
 from megatron.core import mpu
 from megatron.core.num_microbatches_calculator import destroy_num_microbatches_calculator
+from megatron.core.transformer.experimental_attention_variant import cp_balanced_indexer
 from megatron.core.utils import (
     _get_batch_on_this_cp_rank_per_sequence_balancing,
     flatten_batch_for_packed_sequences,
 )
 from megatron.training.arguments import parse_args, validate_args
 from megatron.training.global_vars import destroy_global_vars, set_global_variables
+from megatron.training.utils import packed_seq_utils
 from pretrain_hybrid import get_batch
 from tests.unit_tests.test_utilities import Utils
 
@@ -41,7 +46,7 @@ def initialize_test_environment(
     args.sequence_parallel = True if tp_size > 1 else False
     args.pipeline_model_parallel_size = pp_size
     args.context_parallel_size = cp_size
-    args.hybrid_context_parallel = hybrid_context_parallel
+    args.dynamic_context_parallel = hybrid_context_parallel
     args.max_seqlen_per_cp_rank = max_seqlen_per_cp_rank
     args.sft = sft
     args.micro_batch_size = micro_batch_size
@@ -65,7 +70,7 @@ def initialize_test_environment(
         tensor_model_parallel_size=tp_size,
         pipeline_model_parallel_size=pp_size,
         context_parallel_size=cp_size,
-        hybrid_context_parallel=hybrid_context_parallel,
+        dynamic_context_parallel=hybrid_context_parallel,
     )
     return args
 
@@ -153,6 +158,315 @@ def create_sft_data_iterator(max_seq_length: int = 1024):
     return iter([batch]), num_real_tokens
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_hybrid_scheduler_prebuilds_balanced_indexer_from_normalized_config(monkeypatch, enabled):
+    """The Hybrid scheduler hook follows normalized TransformerConfig values."""
+    args = SimpleNamespace(
+        context_parallel_size=4,
+        sft=False,
+        dataloader_inter_document_masking=False,
+        create_attention_mask_in_dataloader=False,
+        dynamic_context_parallel=False,
+        sequence_packing_scheduler="dp_balanced",
+        # Deliberately disagree with config: the hook must not read raw args.
+        dsa_cp_balance_indexer=not enabled,
+        pad_packed_seq_alignment=8,
+        cuda_graph_impl="none",
+    )
+    config = SimpleNamespace(
+        pipeline_model_parallel_layout=None,
+        mtp_num_layers=0,
+        virtual_pipeline_model_parallel_size=None,
+        dsa_cp_balance_indexer=enabled,
+        dsa_cp_balance_indexer_graph_dynamic_packs=enabled,
+        pad_packed_seq_alignment="max",
+        cuda_graph_impl="transformer_engine",
+        max_seqlen_per_dp_cp_rank=1024,
+        context_parallel_size=4,
+    )
+    packed_seq_params = SimpleNamespace(cp_group=object())
+    scheduler_batch = (
+        object(),  # tokens
+        object(),  # labels
+        object(),  # loss_mask
+        object(),  # attention_mask
+        object(),  # position_ids
+        packed_seq_params,
+        object(),  # padding_mask
+    )
+
+    monkeypatch.setattr(pretrain_hybrid, "get_args", lambda: args)
+    monkeypatch.setattr(pretrain_hybrid, "core_transformer_config_from_args", lambda _args: config)
+    monkeypatch.setattr(pretrain_hybrid.mpu, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(pretrain_hybrid, "mtp_on_this_rank_func", lambda **_kwargs: False)
+    scheduler = MagicMock(return_value=scheduler_batch)
+    finalize = MagicMock(return_value=packed_seq_params)
+    prebuild = MagicMock()
+    monkeypatch.setattr(pretrain_hybrid, "get_batch_on_this_rank_for_sequence_packing", scheduler)
+    monkeypatch.setattr(packed_seq_utils, "finalize_packed_seq_params", finalize)
+    monkeypatch.setattr(cp_balanced_indexer, "prebuild_balanced_layouts", prebuild)
+
+    result = pretrain_hybrid.get_batch(None)
+
+    assert result[-1] is packed_seq_params
+    scheduler.assert_called_once()
+    finalize.assert_called_once_with(packed_seq_params)
+    if enabled:
+        prebuild.assert_called_once_with(
+            packed_seq_params,
+            cp_group=packed_seq_params.cp_group,
+            pad_alignment="max",
+            capacity=4096,
+            graphs_enabled=True,
+            graph_dynamic_packs=True,
+        )
+    else:
+        prebuild.assert_not_called()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_gpt_scheduler_prebuilds_balanced_indexer_from_normalized_config(monkeypatch, enabled):
+    """The GPT scheduler hook follows normalized TransformerConfig values."""
+    args = SimpleNamespace(
+        sequence_packing_scheduler="dp_balanced",
+        dynamic_context_parallel=False,
+        # Deliberately disagree with config: the hook must not read raw args.
+        dsa_cp_balance_indexer=not enabled,
+        pad_packed_seq_alignment=8,
+        cuda_graph_impl="none",
+    )
+    config = SimpleNamespace(
+        pipeline_model_parallel_layout=None,
+        mtp_num_layers=0,
+        virtual_pipeline_model_parallel_size=None,
+        dsa_cp_balance_indexer=enabled,
+        dsa_cp_balance_indexer_graph_dynamic_packs=enabled,
+        pad_packed_seq_alignment="max",
+        cuda_graph_impl="transformer_engine",
+        max_seqlen_per_dp_cp_rank=1024,
+        context_parallel_size=4,
+    )
+    packed_seq_params = SimpleNamespace(cp_group=object())
+    scheduler_batch = (
+        object(),  # tokens
+        object(),  # labels
+        object(),  # loss_mask
+        object(),  # attention_mask
+        object(),  # position_ids
+        packed_seq_params,
+        object(),  # padding_mask
+    )
+
+    monkeypatch.setattr(pretrain_gpt, "get_args", lambda: args)
+    monkeypatch.setattr(pretrain_gpt, "core_transformer_config_from_args", lambda _args: config)
+    monkeypatch.setattr(pretrain_gpt, "mtp_on_this_rank", lambda *_args, **_kwargs: False)
+    scheduler = MagicMock(return_value=scheduler_batch)
+    finalize = MagicMock(return_value=packed_seq_params)
+    prebuild = MagicMock()
+    monkeypatch.setattr(pretrain_gpt, "get_batch_on_this_rank_for_sequence_packing", scheduler)
+    monkeypatch.setattr(packed_seq_utils, "finalize_packed_seq_params", finalize)
+    monkeypatch.setattr(cp_balanced_indexer, "prebuild_balanced_layouts", prebuild)
+
+    result = pretrain_gpt.get_batch(None)
+
+    assert result is scheduler_batch
+    scheduler.assert_called_once()
+    finalize.assert_called_once_with(packed_seq_params)
+    if enabled:
+        prebuild.assert_called_once_with(
+            packed_seq_params,
+            cp_group=packed_seq_params.cp_group,
+            pad_alignment="max",
+            capacity=4096,
+            graphs_enabled=True,
+            graph_dynamic_packs=True,
+        )
+    else:
+        prebuild.assert_not_called()
+
+
+@pytest.mark.parametrize("frontend", ["gpt", "hybrid"])
+def test_scheduler_prebuild_marks_attention_eager_graph_scope(monkeypatch, frontend):
+    """An MLP-only graph must not pin the eager indexer's pack composition."""
+    module = pretrain_gpt if frontend == "gpt" else pretrain_hybrid
+    args = SimpleNamespace(
+        sequence_packing_scheduler="dp_balanced",
+        dynamic_context_parallel=False,
+        context_parallel_size=4,
+        sft=False,
+        dataloader_inter_document_masking=False,
+        create_attention_mask_in_dataloader=False,
+    )
+    config = SimpleNamespace(
+        pipeline_model_parallel_layout=None,
+        mtp_num_layers=0,
+        virtual_pipeline_model_parallel_size=None,
+        dsa_cp_balance_indexer=True,
+        dsa_cp_balance_indexer_graph_dynamic_packs=False,
+        pad_packed_seq_alignment="max",
+        cuda_graph_impl="transformer_engine",
+        cuda_graph_modules=["mlp"],
+        max_seqlen_per_dp_cp_rank=1024,
+        context_parallel_size=4,
+    )
+    packed_seq_params = SimpleNamespace(cp_group=object())
+    scheduler_batch = (
+        object(),
+        object(),
+        object(),
+        object(),
+        object(),
+        packed_seq_params,
+        object(),
+    )
+
+    monkeypatch.setattr(module, "get_args", lambda: args)
+    monkeypatch.setattr(module, "core_transformer_config_from_args", lambda _args: config)
+    monkeypatch.setattr(
+        module,
+        "get_batch_on_this_rank_for_sequence_packing",
+        MagicMock(return_value=scheduler_batch),
+    )
+    finalize = MagicMock(return_value=packed_seq_params)
+    monkeypatch.setattr(packed_seq_utils, "finalize_packed_seq_params", finalize)
+    prebuild = MagicMock()
+    monkeypatch.setattr(cp_balanced_indexer, "prebuild_balanced_layouts", prebuild)
+    if frontend == "gpt":
+        monkeypatch.setattr(module, "mtp_on_this_rank", lambda *_args, **_kwargs: False)
+        result = module.get_batch(None)
+        assert result is scheduler_batch
+    else:
+        monkeypatch.setattr(module.mpu, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(module, "mtp_on_this_rank_func", lambda **_kwargs: False)
+        result = module.get_batch(None)
+        assert result[-1] is packed_seq_params
+
+    finalize.assert_called_once_with(packed_seq_params)
+    prebuild.assert_called_once_with(
+        packed_seq_params,
+        cp_group=packed_seq_params.cp_group,
+        pad_alignment="max",
+        capacity=None,
+        graphs_enabled=False,
+        graph_dynamic_packs=False,
+    )
+
+
+def test_hybrid_legacy_thd_prebuilds_after_forward_constructs_params(monkeypatch):
+    """Raw-cu Hybrid batches get their sole prebuild after PackedSeqParams exists."""
+    config = SimpleNamespace(
+        dsa_cp_balance_indexer=True,
+        dsa_cp_balance_indexer_graph_dynamic_packs=False,
+        pad_packed_seq_alignment=12,
+        cuda_graph_impl="local",
+    )
+    args = SimpleNamespace(seq_length=4096)
+    cu_seqlens = torch.tensor([[0, 1024, 4096]], dtype=torch.int32)
+    loss_mask = torch.ones(4096)
+    tokens = torch.zeros(4096, dtype=torch.long)
+    batch = (
+        None,  # attention_mask
+        cu_seqlens,
+        None,  # cu_seqlens_padded
+        object(),  # hybrid_cp_group
+        torch.zeros_like(tokens),  # labels
+        torch.tensor(4),  # local_cp_size
+        loss_mask,
+        torch.tensor(3072),  # max_seqlen
+        torch.arange(4096),  # position_ids
+        tokens,
+        None,  # padding_mask
+        None,  # packed_seq_params: constructed in forward_step
+    )
+
+    monkeypatch.setattr(pretrain_hybrid, "get_args", lambda: args)
+    monkeypatch.setattr(pretrain_hybrid, "get_timers", MagicMock(return_value=MagicMock()))
+    monkeypatch.setattr(pretrain_hybrid, "get_batch", MagicMock(return_value=batch))
+    finalize = MagicMock(side_effect=lambda params: params)
+    monkeypatch.setattr(packed_seq_utils, "finalize_packed_seq_params", finalize)
+    monkeypatch.setattr(pretrain_hybrid, "update_seqlen_stats_from_cu_seqlens", MagicMock())
+    monkeypatch.setattr(pretrain_hybrid, "stimer", MagicMock())
+
+    def get_model_attr(_model, attr):
+        return {"vp_stage": None, "config": config}[attr]
+
+    monkeypatch.setattr(pretrain_hybrid, "get_attr_wrapped_model", get_model_attr)
+    prebuild = MagicMock()
+    monkeypatch.setattr(cp_balanced_indexer, "prebuild_balanced_layouts", prebuild)
+    model = MagicMock(return_value=torch.zeros(4096))
+
+    pretrain_hybrid.forward_step(None, model)
+
+    (packed_seq_params,), kwargs = prebuild.call_args
+    finalize.assert_called_once_with(packed_seq_params)
+    prebuild.assert_called_once()
+    assert packed_seq_params.cu_seqlens_q.tolist() == [0, 1024, 4096]
+    assert kwargs == {
+        "cp_group": batch[3],
+        "pad_alignment": 12,
+        "capacity": None,
+        "graphs_enabled": True,
+        "graph_dynamic_packs": False,
+    }
+
+
+@pytest.mark.parametrize("tp_rank", [0, 1])
+@pytest.mark.parametrize("needs_padding_mask", [False, True])
+def test_get_batch_on_this_tp_rank_full_iteration_cudagraph_safe(
+    monkeypatch, tp_rank, needs_padding_mask
+):
+    """Optional batch inputs must not require host/device transfers during capture."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA Graph capture requires CUDA")
+
+    from megatron.training.utils import common_utils
+
+    torch.cuda.set_device(Utils.rank % torch.cuda.device_count())
+    device = torch.cuda.current_device()
+    shape = (1, 4)
+    data = {
+        "tokens": torch.ones(shape, dtype=torch.int64, device=device),
+        "labels": torch.ones(shape, dtype=torch.int64, device=device),
+        "loss_mask": torch.ones(shape, dtype=torch.float32, device=device),
+        "position_ids": torch.arange(shape[1], dtype=torch.int64, device=device).view(shape),
+    }
+    if needs_padding_mask:
+        data["padding_mask"] = torch.zeros(shape, dtype=torch.bool, device=device)
+
+    args = SimpleNamespace(
+        create_attention_mask_in_dataloader=False,
+        cuda_graph_impl="full_iteration",
+        dynamic_context_parallel=False,
+        micro_batch_size=shape[0],
+        pipeline_model_parallel_size=1,
+        seq_length=shape[1],
+        sft=False,
+    )
+    monkeypatch.setattr(common_utils, "get_args", lambda: args)
+    monkeypatch.setattr(common_utils.mpu, "get_tensor_model_parallel_rank", lambda: tp_rank)
+    monkeypatch.setattr(common_utils.mpu, "get_tensor_model_parallel_src_rank", lambda: 0)
+    monkeypatch.setattr(common_utils.mpu, "get_tensor_model_parallel_group", lambda: None)
+    monkeypatch.setattr(torch.distributed, "broadcast", lambda *args, **kwargs: None)
+
+    data_iterator = iter([data]) if tp_rank == 0 else None
+    marker = torch.zeros((), device=device)
+    marker.add_(1)
+    marker.zero_()
+    graph = torch.cuda.CUDAGraph()
+    torch.cuda.synchronize()
+    with torch.cuda.graph(graph):
+        marker.add_(1)
+        batch = common_utils.get_batch_on_this_tp_rank(
+            data_iterator, needs_padding_mask=needs_padding_mask
+        )
+    graph.replay()
+    torch.cuda.synchronize()
+
+    # Capture records CUDA work without executing it; one replay increments once.
+    assert marker.item() == 1
+    assert (batch["padding_mask"] is not None) == needs_padding_mask
+
+
 @pytest.mark.parametrize("tp_size", [1, 2, 4])
 @pytest.mark.parametrize("pp_size", [1, 2, 4])
 @pytest.mark.parametrize("cp_size", [1, 2, 4])
@@ -190,7 +504,12 @@ def test_sft_batch(tp_size, pp_size, cp_size, seq_length):
         max_seqlen,
         position_ids,
         tokens,
+        padding_mask,
+        packed_seq_params,
     ) = get_batch(data_iterator)
+
+    assert padding_mask is None
+    assert packed_seq_params is None
 
     is_first = mpu.is_pipeline_first_stage()
     is_last = mpu.is_pipeline_last_stage()
@@ -556,7 +875,12 @@ def test_inter_document_masking_batch(tp_size, pp_size, cp_size, seq_length):
         max_seqlen,
         position_ids,
         tokens,
+        padding_mask,
+        packed_seq_params,
     ) = get_batch(data_iterator)
+
+    assert padding_mask is None
+    assert packed_seq_params is None
 
     is_first = mpu.is_pipeline_first_stage()
     is_last = mpu.is_pipeline_last_stage()
@@ -757,7 +1081,12 @@ def test_pretrain_batch(
         max_seqlen,
         position_ids,
         tokens,
+        padding_mask,
+        packed_seq_params,
     ) = get_batch(data_iterator)
+
+    assert padding_mask is None
+    assert packed_seq_params is None
 
     is_first = mpu.is_pipeline_first_stage()
     is_last = mpu.is_pipeline_last_stage()
@@ -903,6 +1232,7 @@ def test_pretrain_batch(
 
 def create_hybrid_cp_data_iterator(seq_length: int = 1024, cp_size: int = 1):
     # Pack n_seqs equal-length sequences; total length must be divisible by 2 * cp_size for CP splitting
+    device = torch.cuda.current_device()
     n_seqs = max(2, 2 * cp_size)
     align = max(1, 2 * cp_size)
     seq_len_each = (seq_length // n_seqs // align) * align
@@ -910,28 +1240,24 @@ def create_hybrid_cp_data_iterator(seq_length: int = 1024, cp_size: int = 1):
         seq_len_each = align
     total_seq_len = n_seqs * seq_len_each
 
-    text = torch.randint(0, 10000, (1, total_seq_len + 1), dtype=torch.int64)
-    tokens = text[:, :-1].contiguous()  # (1, total_seq_len)
-    labels = text[:, 1:].contiguous()  # (1, total_seq_len)
-    loss_mask = torch.ones((1, total_seq_len), dtype=torch.float32)
+    text = torch.randint(0, 10000, (total_seq_len + 1,), dtype=torch.int64, device=device)
+    tokens = text[:-1].contiguous()  # (total_seq_len,)
+    labels = text[1:].contiguous()  # (total_seq_len,)
+    loss_mask = torch.ones((total_seq_len,), dtype=torch.float32, device=device)
     position_ids = torch.cat(
-        [torch.arange(seq_len_each, dtype=torch.int64) for _ in range(n_seqs)]
-    ).unsqueeze(
-        0
-    )  # (1, total_seq_len)
+        [torch.arange(seq_len_each, dtype=torch.int64, device=device) for _ in range(n_seqs)]
+    )  # (total_seq_len,)
 
     cu_seqlens = torch.cat(
         [
-            torch.zeros(1, dtype=torch.int32),
-            torch.cumsum(torch.tensor([seq_len_each] * n_seqs, dtype=torch.int64), dim=0).to(
-                torch.int32
-            ),
+            torch.zeros(1, dtype=torch.int32, device=device),
+            torch.cumsum(
+                torch.tensor([seq_len_each] * n_seqs, dtype=torch.int64, device=device), dim=0
+            ).to(torch.int32),
         ]
-    ).unsqueeze(
-        0
-    )  # (1, n_seqs + 1) — dataloader always carries a batch dim
-    max_seqlen = torch.tensor([seq_len_each], dtype=torch.int32)
-    local_cp_size_tensor = torch.tensor([cp_size], dtype=torch.int32)
+    )  # (n_seqs + 1,)
+    max_seqlen = torch.tensor([seq_len_each], dtype=torch.int32, device=device)
+    local_cp_size_tensor = torch.tensor([cp_size], dtype=torch.int32, device=device)
 
     batch = {
         "tokens": tokens,
@@ -986,7 +1312,12 @@ def test_hybrid_cp_batch(tp_size, cp_size, seq_length, create_attention_mask):
         max_seqlen,
         position_ids,
         tokens,
+        padding_mask,
+        packed_seq_params,
     ) = get_batch(data_iterator)
+
+    assert padding_mask is not None
+    assert packed_seq_params is not None
 
     # Presence checks
     assert tokens is not None
@@ -994,9 +1325,11 @@ def test_hybrid_cp_batch(tp_size, cp_size, seq_length, create_attention_mask):
     assert loss_mask is not None
     assert position_ids is not None
     assert attention_mask is None
-    assert cu_seqlens is not None
-    assert max_seqlen is not None
-    assert local_cp_size is not None
+    assert cu_seqlens is None
+    assert cu_seqlens_padded is None
+    assert hybrid_cp_group is None
+    assert max_seqlen is None
+    assert local_cp_size is None
 
     # Data iterator parameters (must match create_hybrid_cp_data_iterator)
     n_seqs = max(2, 2 * cp_size)
@@ -1024,44 +1357,155 @@ def test_hybrid_cp_batch(tp_size, cp_size, seq_length, create_attention_mask):
         1,
         seq_len_per_rank,
     ), f"Expected position_ids shape (1, {seq_len_per_rank}), got {position_ids.shape}"
+    assert padding_mask.shape == (
+        1,
+        seq_len_per_rank,
+    ), f"Expected padding_mask shape (1, {seq_len_per_rank}), got {padding_mask.shape}"
 
     # Dtype checks
     assert tokens.dtype == torch.int64
     assert labels.dtype == torch.int64
     assert loss_mask.dtype == torch.float32
     assert position_ids.dtype == torch.int64
+    assert padding_mask.dtype == torch.bool
+    assert not padding_mask.any()
 
     # Loss mask is all-ones (no masking in the HybridCP pretrain dataloader)
     assert loss_mask.sum().item() == seq_len_per_rank
 
-    # cu_seqlens: 2-D int32 (1, n_seqs + 1) after flatten_batch_for_packed_sequences.
-    assert cu_seqlens.shape == (
-        1,
-        n_seqs + 1,
-    ), f"Expected cu_seqlens shape (1, {n_seqs + 1}), got {cu_seqlens.shape}"
+    # Sequence-packing metadata is returned through PackedSeqParams.
+    expected_cu_seqlens = torch.arange(
+        0, total_seq_len + 1, seq_len_each, dtype=torch.int32, device=tokens.device
+    )
+    assert torch.equal(packed_seq_params.cu_seqlens_q, expected_cu_seqlens)
+    assert torch.equal(packed_seq_params.cu_seqlens_kv, expected_cu_seqlens)
+    assert torch.equal(packed_seq_params.cu_seqlens_q_padded, expected_cu_seqlens)
+    assert torch.equal(packed_seq_params.cu_seqlens_kv_padded, expected_cu_seqlens)
+    assert packed_seq_params.max_seqlen_q == seq_len_each
+    assert packed_seq_params.max_seqlen_kv == seq_len_each
+    assert packed_seq_params.local_cp_size == cp_size
+    assert packed_seq_params.cp_group is not None
+
+    Utils.destroy_model_parallel()
+
+
+def create_inter_document_masking_data_iterator(seq_length: int = 1024, micro_batch_size: int = 2):
+    """Create a mock data iterator for inter-document masking with mbs > 1.
+
+    Mimics what default_collate produces from GPTDataset with
+    inter_document_masking=True: each sample has its own padded cu_seqlens
+    row, collated into (micro_batch_size, padded_len).
+    """
+    padded_len = seq_length + 1
+    cu_seqlens = torch.full((micro_batch_size, padded_len), seq_length, dtype=torch.int32)
+    max_seqlens = []
+
+    for i in range(micro_batch_size):
+        n_docs = torch.randint(2, 6, (1,)).item()
+        boundaries = sorted(torch.randint(1, seq_length, (n_docs - 1,)).tolist())
+        boundaries = [0] + boundaries + [seq_length]
+        for j, val in enumerate(boundaries):
+            cu_seqlens[i, j] = val
+        seg_lengths = [boundaries[k + 1] - boundaries[k] for k in range(len(boundaries) - 1)]
+        max_seqlens.append(max(seg_lengths))
+
+    max_seqlen = torch.tensor(max_seqlens, dtype=torch.int32)
+
+    tokens = torch.randint(0, 10000, (micro_batch_size, seq_length), dtype=torch.int64)
+    labels = torch.randint(0, 10000, (micro_batch_size, seq_length), dtype=torch.int64)
+    loss_mask = torch.ones(micro_batch_size, seq_length, dtype=torch.float32)
+    position_ids = (
+        torch.arange(seq_length, dtype=torch.int64)
+        .unsqueeze(0)
+        .expand(micro_batch_size, -1)
+        .clone()
+    )
+
+    batch = {
+        "tokens": tokens,
+        "labels": labels,
+        "loss_mask": loss_mask,
+        "position_ids": position_ids,
+        "cu_seqlens": cu_seqlens,
+        "max_seqlen": max_seqlen,
+    }
+    return iter([batch])
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+@pytest.mark.parametrize("micro_batch_size", [1, 2, 4])
+@pytest.mark.parametrize("seq_length", [1024])
+def test_inter_document_masking_multi_mbs_batch(tp_size, micro_batch_size, seq_length):
+    """Verify cu_seqlens is correctly broadcast and merged when mbs > 1 with TP > 1.
+
+    Regression test: the receiver in get_batch_on_this_tp_rank used to allocate
+    cu_seqlens as (1, numel) instead of (mbs, padded_len), which caused
+    flatten_batch_for_packed_sequences to silently drop all samples after the
+    first on non-zero TP ranks.
+    """
+    if tp_size > torch.cuda.device_count():
+        pytest.skip(
+            f"Skipping test because tp_size > torch.cuda.device_count() "
+            f"({tp_size} > {torch.cuda.device_count()})"
+        )
+
+    dp_size = int(os.environ.get("WORLD_SIZE", 1)) // tp_size
+    global_batch_size = micro_batch_size * dp_size
+    args = initialize_test_environment(
+        tp_size,
+        pp_size=1,
+        cp_size=1,
+        seq_length=seq_length,
+        micro_batch_size=micro_batch_size,
+        global_batch_size=global_batch_size,
+        sft=False,
+    )
+    args.dataloader_inter_document_masking = True
+
+    data_iterator = None
+    if mpu.get_tensor_model_parallel_rank() == 0:
+        data_iterator = create_inter_document_masking_data_iterator(
+            seq_length, micro_batch_size=micro_batch_size
+        )
+
+    (
+        attention_mask,
+        cu_seqlens,
+        cu_seqlens_padded,
+        hybrid_cp_group,
+        labels,
+        local_cp_size,
+        loss_mask,
+        max_seqlen,
+        position_ids,
+        tokens,
+        padding_mask,
+        packed_seq_params,
+    ) = get_batch(data_iterator)
+
+    assert padding_mask is None
+    assert packed_seq_params is None
+
+    total_tokens = micro_batch_size * seq_length
+
+    assert tokens is not None
+    assert tokens.shape == (1, total_tokens)
+    assert labels is not None
+    assert labels.shape == (1, total_tokens)
+    assert loss_mask is not None
+    assert loss_mask.shape == (1, total_tokens)
+    assert position_ids is not None
+    assert position_ids.shape == (1, total_tokens)
+
+    assert cu_seqlens is not None
+    assert cu_seqlens.dim() == 2
+    assert cu_seqlens.shape[0] == 1
     assert cu_seqlens.dtype == torch.int32
     assert cu_seqlens[0, 0].item() == 0
-    assert cu_seqlens[0, -1].item() == total_seq_len
+    assert cu_seqlens[0, -1].item() == total_tokens
+    assert cu_seqlens.shape[1] >= micro_batch_size + 1
 
-    # max_seqlen: scalar int32 equal to the per-sequence length in the iterator
-    assert max_seqlen.shape == (1,)
-    assert max_seqlen.dtype == torch.int32
-    assert max_seqlen.item() == seq_len_each
-
-    # local_cp_size: scalar int32 equal to cp_size
-    assert local_cp_size.shape == (1,)
-    assert local_cp_size.dtype == torch.int32
-    assert local_cp_size.item() == cp_size
-
-    if cp_size > 1:
-        assert cu_seqlens_padded is not None
-        assert cu_seqlens_padded.shape == (1, n_seqs + 1)
-        assert cu_seqlens_padded.dtype == torch.int32
-        assert cu_seqlens_padded[0, 0].item() == 0
-        assert cu_seqlens_padded[0, -1].item() == total_seq_len
-        assert hybrid_cp_group is not None
-    else:
-        assert cu_seqlens_padded is None
-        assert hybrid_cp_group is None
+    assert max_seqlen is not None
+    assert max_seqlen.numel() == 1
 
     Utils.destroy_model_parallel()

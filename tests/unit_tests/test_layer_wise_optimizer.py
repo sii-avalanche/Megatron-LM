@@ -1,6 +1,7 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -10,19 +11,299 @@ from packaging.version import Version
 
 from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
-from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+from megatron.core.optimizer import ChainedOptimizer, OptimizerConfig, get_megatron_optimizer
+from megatron.core.optimizer import layer_wise_optimizer as layer_wise_optimizer_module
 from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
 from megatron.core.optimizer.optimizer import Float16OptimizerWithFloat16Params
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.layers import param_is_not_tensor_parallel_duplicate
 from megatron.core.transformer import TransformerConfig
 from megatron.core.utils import get_pg_rank, get_pg_size
 from tests.unit_tests.test_utilities import Utils
 
-# Skip all tests in this file for LTS versions
-pytestmark = pytest.mark.skipif(
+skip_layerwise_lts = pytest.mark.skipif(
     Version(os.getenv('NVIDIA_PYTORCH_VERSION', "24.01")) <= Version("25.05"),
-    reason="Skip layer-wise optimizer for LTS test",
+    reason="Skip the legacy layer-wise optimizer suite for LTS images",
 )
+
+
+class _RankGroup:
+    """Minimal process-group stand-in for duplicate-filter tests."""
+
+    def __init__(self, rank):
+        self._rank = rank
+
+    def rank(self):
+        return self._rank
+
+
+@pytest.mark.parametrize("expert_rank", [0, 1])
+def test_shard_params_keeps_expert_plane_when_dense_dp_is_singleton(monkeypatch, expert_rank):
+    """Expert ownership must not be disabled by a singleton dense-DP group."""
+    dp_group = object()
+    expert_dp_group = object()
+    monkeypatch.setattr(
+        layer_wise_optimizer_module, "get_pg_size", lambda group: 1 if group is dp_group else 2
+    )
+    monkeypatch.setattr(
+        layer_wise_optimizer_module,
+        "get_pg_rank",
+        lambda group: 0 if group is dp_group else expert_rank,
+    )
+
+    dense_param = nn.Parameter(torch.ones(1))
+    expert_params = [nn.Parameter(torch.ones(size)) for size in (1, 2, 3)]
+    base_optimizer = torch.optim.SGD(
+        [
+            {"params": [dense_param], "is_expert_parallel": False},
+            {"params": expert_params, "is_expert_parallel": True},
+        ],
+        lr=0.1,
+    )
+    optimizer = LayerWiseDistributedOptimizer.__new__(LayerWiseDistributedOptimizer)
+    optimizer.pg_collection = SimpleNamespace(dp_cp=dp_group, expt_dp=expert_dp_group)
+
+    optimizer.shard_params([base_optimizer])
+
+    assert optimizer.dp_cp_params_list is None
+    assert optimizer.expt_dp_params_list is not None
+    owned_ids = [id(param) for shard in optimizer.expt_dp_params_list for param in shard]
+    assert sorted(owned_ids) == sorted(id(param) for param in expert_params)
+    local_ids = {id(param) for param in base_optimizer.param_groups[1]["params"]}
+    assert local_ids == {id(param) for param in optimizer.expt_dp_params_list[expert_rank]}
+    assert [id(param) for param in base_optimizer.param_groups[0]["params"]] == [id(dense_param)]
+
+
+def test_allgather_params_ignores_completely_empty_plane(monkeypatch):
+    """An ownership plane with no parameters is a valid no-op."""
+    optimizer = LayerWiseDistributedOptimizer.__new__(LayerWiseDistributedOptimizer)
+    optimizer.pg_collection = SimpleNamespace(dp_cp=object(), expt_dp=object())
+    optimizer.dp_cp_params_list = [[], []]
+    optimizer.expt_dp_params_list = None
+
+    def fail_all_gather(*args, **kwargs):
+        raise AssertionError("all_gather must not run for a completely empty plane")
+
+    monkeypatch.setattr(torch.distributed, "all_gather", fail_all_gather)
+    optimizer.allgather_params()
+
+
+def test_allgather_params_accepts_empty_first_shard(monkeypatch):
+    """Device and dtype discovery must use the first non-empty ownership shard."""
+    group = object()
+    param = nn.Parameter(torch.zeros(3))
+    optimizer = LayerWiseDistributedOptimizer.__new__(LayerWiseDistributedOptimizer)
+    optimizer.pg_collection = SimpleNamespace(dp_cp=group, expt_dp=object())
+    optimizer.dp_cp_params_list = [[], [param]]
+    optimizer.expt_dp_params_list = None
+    monkeypatch.setattr(layer_wise_optimizer_module, "get_pg_rank", lambda _: 0)
+
+    def fake_all_gather(output_list, src, group):
+        assert src.numel() == 0
+        output_list[1].fill_(5.0)
+
+    monkeypatch.setattr(torch.distributed, "all_gather", fake_all_gather)
+    optimizer.allgather_params()
+    torch.testing.assert_close(param, torch.full_like(param, 5.0))
+
+
+def test_broadcast_params_runs_expert_plane_without_dense_plane(monkeypatch):
+    """Dense and expert broadcasts are independent ownership domains."""
+    expert_group = object()
+    expert_params = [nn.Parameter(torch.tensor([1.0])), nn.Parameter(torch.tensor([2.0]))]
+    optimizer = LayerWiseDistributedOptimizer.__new__(LayerWiseDistributedOptimizer)
+    optimizer.pg_collection = SimpleNamespace(dp_cp=object(), expt_dp=expert_group)
+    optimizer.dp_cp_params_list = None
+    optimizer.expt_dp_params_list = [[expert_params[0]], [expert_params[1]]]
+    calls = []
+    monkeypatch.setattr(torch.distributed, "get_global_rank", lambda _, rank: rank + 10)
+    monkeypatch.setattr(
+        torch.distributed,
+        "broadcast",
+        lambda param, src, group: calls.append((id(param), src, group)),
+    )
+
+    optimizer.broadcast_params()
+
+    assert calls == [
+        (id(expert_params[0]), 10, expert_group),
+        (id(expert_params[1]), 11, expert_group),
+    ]
+
+
+def test_expert_parameters_use_expert_tp_duplicate_filter():
+    """Expert parameters use ETP, while ordinary parameters use dense TP."""
+    param = nn.Parameter(torch.ones(1))
+    param.tensor_model_parallel = False
+    dense_tp_group = _RankGroup(rank=0)
+    expert_tp_group = _RankGroup(rank=1)
+
+    param.allreduce = True
+    assert param_is_not_tensor_parallel_duplicate(param, dense_tp_group, expert_tp_group)
+
+    param.allreduce = False
+    assert not param_is_not_tensor_parallel_duplicate(param, dense_tp_group, expert_tp_group)
+
+    param.tensor_model_parallel = True
+    assert param_is_not_tensor_parallel_duplicate(param, dense_tp_group, expert_tp_group)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_bf16_main_parameter_preserves_expert_reduction_metadata():
+    """The FP32 optimizer master must retain expert-topology routing metadata."""
+    param = nn.Parameter(torch.ones(4, dtype=torch.bfloat16, device="cuda"))
+    param.allreduce = False
+    base_optimizer = torch.optim.SGD([param], lr=0.1)
+    config = OptimizerConfig(optimizer="sgd", lr=0.1, bf16=True)
+
+    optimizer = Float16OptimizerWithFloat16Params(base_optimizer, config, None, None)
+
+    main_param = optimizer.fp32_from_float16_groups[0][0]
+    assert main_param.allreduce is False
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or int(os.getenv("WORLD_SIZE", "1")) < 2
+    or int(os.getenv("WORLD_SIZE", "1")) % 2,
+    reason="Requires an even multi-GPU world",
+)
+class TestLayerWiseExpertTopology:
+    """Distributed regressions for independent dense-DP and expert-DP ownership."""
+
+    @pytest.fixture(autouse=True, params=["etp_split", "ep_split"])
+    def setup_and_teardown(self, request):
+        world_size = int(os.environ["WORLD_SIZE"])
+        if request.param == "etp_split":
+            tensor_parallel_size = world_size
+            self.expert_model_parallel_size = 1
+            self.expert_tensor_parallel_size = world_size // 2
+        else:
+            if world_size < 4:
+                pytest.skip("EP topology requires at least four GPUs")
+            tensor_parallel_size = world_size // 2
+            self.expert_model_parallel_size = 2
+            self.expert_tensor_parallel_size = 1
+        Utils.initialize_model_parallel(
+            tensor_model_parallel_size=tensor_parallel_size,
+            expert_model_parallel_size=self.expert_model_parallel_size,
+            expert_tensor_parallel_size=self.expert_tensor_parallel_size,
+        )
+        yield
+        Utils.destroy_model_parallel()
+
+    @staticmethod
+    def _process_groups():
+        return ProcessGroupCollection.use_mpu_process_groups(["tp", "expt_tp", "dp_cp", "expt_dp"])
+
+    def _make_optimizer(self, params, clip_grad):
+        config = OptimizerConfig(
+            optimizer="sgd",
+            lr=0.1,
+            min_lr=0.0,
+            weight_decay=0.0,
+            sgd_momentum=0.0,
+            clip_grad=clip_grad,
+            log_num_zeros_in_grad=True,
+            bf16=False,
+            use_distributed_optimizer=False,
+            params_dtype=torch.float32,
+        )
+        base_optimizer = torch.optim.SGD(
+            [{"params": params, "is_expert_parallel": True}], lr=config.lr
+        )
+        optimizer = LayerWiseDistributedOptimizer(
+            [FP32Optimizer(base_optimizer, config, None)], config, self._process_groups()
+        )
+        return optimizer
+
+    @staticmethod
+    def _assert_group_replicas_equal(param, group):
+        replicas = [
+            torch.empty_like(param) for _ in range(torch.distributed.get_world_size(group=group))
+        ]
+        torch.distributed.all_gather(replicas, param, group=group)
+        for replica in replicas[1:]:
+            torch.testing.assert_close(replica, replicas[0], rtol=0, atol=0)
+
+    def test_expert_shards_have_one_edp_owner_and_exact_norm(self):
+        """Each ETP shard contributes once to norm and clipping, not once per EDP replica."""
+        expert_scale = parallel_state.get_expert_model_parallel_rank() + 1
+        param = nn.Parameter(torch.full((8,), expert_scale, dtype=torch.float32, device="cuda"))
+        param.tensor_model_parallel = True
+        param.allreduce = False
+        param.main_grad = torch.full_like(param, 3.0 * expert_scale)
+        optimizer = self._make_optimizer([param], clip_grad=1.0)
+
+        assert optimizer.dp_cp_params_list is None
+        assert optimizer.expt_dp_params_list is not None
+        local_owner_count = len(optimizer.chained_optimizers[0].get_parameters())
+        global_owner_count = torch.tensor(local_owner_count, dtype=torch.int64, device="cuda")
+        torch.distributed.all_reduce(global_owner_count)
+        expected_shards = self.expert_model_parallel_size * self.expert_tensor_parallel_size
+        assert global_owner_count.item() == expected_shards
+
+        update_successful, grad_norm, num_zeros = optimizer.step()
+
+        expert_scale_sq_sum = sum(
+            scale**2 for scale in range(1, self.expert_model_parallel_size + 1)
+        )
+        expected_norm = (
+            self.expert_tensor_parallel_size * param.numel() * 3.0**2 * expert_scale_sq_sum
+        ) ** 0.5
+        assert update_successful
+        assert grad_norm == pytest.approx(expected_norm, rel=1e-6, abs=1e-6)
+        assert num_zeros == 0
+        clip_coefficient = 1.0 / (expected_norm + 1.0e-6)
+        expected_param = torch.full_like(
+            param, expert_scale - 0.1 * 3.0 * expert_scale * clip_coefficient
+        )
+        torch.testing.assert_close(param, expected_param, rtol=1e-6, atol=1e-6)
+        self._assert_group_replicas_equal(param, optimizer.pg_collection.expt_dp)
+
+    def test_nonpartitioned_expert_params_use_expert_tp_for_stats(self):
+        """ETP replicas are deduplicated without dropping EDP-owned expert parameters."""
+        expert_scale = parallel_state.get_expert_model_parallel_rank() + 1
+        first = nn.Parameter(torch.full((8,), expert_scale, dtype=torch.float32, device="cuda"))
+        second = nn.Parameter(torch.full((8,), expert_scale, dtype=torch.float32, device="cuda"))
+        for param in (first, second):
+            param.tensor_model_parallel = False
+            param.allreduce = False
+        first_grad = torch.tensor([0, 0, 0, 0, 3, 3, 3, 3], device="cuda", dtype=torch.float32)
+        second_grad = torch.tensor([0, 0, 4, 4, 4, 4, 4, 4], device="cuda", dtype=torch.float32)
+        first_grad *= expert_scale
+        second_grad *= expert_scale
+        first.main_grad = first_grad.clone()
+        second.main_grad = second_grad.clone()
+        per_expert_norm_sq = 4 * 3.0**2 + 6 * 4.0**2
+        expert_scale_sq_sum = sum(
+            scale**2 for scale in range(1, self.expert_model_parallel_size + 1)
+        )
+        expected_norm = (expert_scale_sq_sum * per_expert_norm_sq) ** 0.5
+        optimizer = self._make_optimizer([first, second], clip_grad=expected_norm / 2.0)
+
+        local_owner_count = len(optimizer.chained_optimizers[0].get_parameters())
+        global_owner_count = torch.tensor(local_owner_count, dtype=torch.int64, device="cuda")
+        torch.distributed.all_reduce(global_owner_count)
+        expected_owned_params = (
+            2 * self.expert_model_parallel_size * self.expert_tensor_parallel_size
+        )
+        assert global_owner_count.item() == expected_owned_params
+
+        update_successful, grad_norm, num_zeros = optimizer.step()
+
+        assert update_successful
+        assert grad_norm == pytest.approx(expected_norm, rel=1e-6, abs=1e-6)
+        assert num_zeros == 6 * self.expert_model_parallel_size
+        clip_coefficient = (expected_norm / 2.0) / (expected_norm + 1.0e-6)
+        torch.testing.assert_close(
+            first, torch.full_like(first, expert_scale) - 0.1 * first_grad * clip_coefficient
+        )
+        torch.testing.assert_close(
+            second, torch.full_like(second, expert_scale) - 0.1 * second_grad * clip_coefficient
+        )
+        self._assert_group_replicas_equal(first, optimizer.pg_collection.expt_dp)
+        self._assert_group_replicas_equal(second, optimizer.pg_collection.expt_dp)
 
 
 class SimpleModel(nn.Module):
@@ -59,9 +340,163 @@ class TinyModel(nn.Module):
         return self.fc1(x)
 
 
+def test_layerwise_step_hook_is_noop_without_chunked_offload():
+    """Disabled offload must not inspect child-only manager attributes or rebuild pipeline state."""
+
+    optimizer = object.__new__(LayerWiseDistributedOptimizer)
+    optimizer.config = SimpleNamespace(chunked_optimizer_state_offload=False)
+    optimizer.chained_optimizers = [object()]
+
+    assert optimizer._managed_optimizer_state_offload_child_indices() == ()
+    optimizer._before_child_step(0)
+
+
+def test_layerwise_fraction_zero_skips_offload_specific_child_inspection(monkeypatch):
+    """A zero fraction must bypass Muon schema inspection and offloader construction."""
+
+    class FakeWrappedOptimizer:
+        def __init__(self, optimizer, config, grad_scaler, init_state_fn):
+            self.optimizer = optimizer
+            self.config = config
+            self._optimizer_state_offloader = None
+
+    def fake_shard_params(self, optimizers, full_param_layouts=None, model_chunks=None):
+        self.dp_cp_params_list = []
+        self.expt_dp_params_list = []
+
+    monkeypatch.setattr(
+        "megatron.core.optimizer.layer_wise_optimizer.Float16OptimizerWithFloat16Params",
+        FakeWrappedOptimizer,
+    )
+    monkeypatch.setattr(LayerWiseDistributedOptimizer, "shard_params", fake_shard_params)
+    config = SimpleNamespace(
+        bf16=True,
+        chunked_optimizer_state_offload=True,
+        optimizer_state_offload_fraction=0.0,
+        overlap_param_gather=False,
+        use_layer_wise_param_layout=False,
+    )
+
+    optimizer = LayerWiseDistributedOptimizer([object()], config)
+
+    assert optimizer._managed_optimizer_state_offload_child_indices() == ()
+    LayerWiseDistributedOptimizer._before_child_step(optimizer, 0)
+
+
+def test_layerwise_offload_rejects_multiple_nonempty_muon_children(monkeypatch):
+    """The supported LayerWise offload schema has at most one local Muon child."""
+
+    from megatron.core.optimizer.emerging_optimizers import TensorParallelMuon
+
+    class FakeWrappedOptimizer:
+        def __init__(self, optimizer, config, grad_scaler, init_state_fn):
+            self.optimizer = optimizer
+            self.config = config
+            self.fp32_from_float16_groups = [[]]
+            self._optimizer_state_offloader = None
+
+    def fake_shard_params(self, optimizers, full_param_layouts=None, model_chunks=None):
+        self.dp_cp_params_list = []
+        self.expt_dp_params_list = []
+
+    raw_optimizers = []
+    for _ in range(2):
+        raw_optimizer = object.__new__(TensorParallelMuon)
+        raw_optimizer.param_groups = [{"params": [object()]}]
+        raw_optimizers.append(raw_optimizer)
+
+    monkeypatch.setattr(
+        "megatron.core.optimizer.layer_wise_optimizer.Float16OptimizerWithFloat16Params",
+        FakeWrappedOptimizer,
+    )
+    monkeypatch.setattr(LayerWiseDistributedOptimizer, "shard_params", fake_shard_params)
+    config = SimpleNamespace(
+        bf16=True,
+        chunked_optimizer_state_offload=True,
+        optimizer_state_offload_fraction=1.0,
+        overlap_param_gather=False,
+        use_layer_wise_param_layout=False,
+    )
+
+    with pytest.raises(AssertionError, match="at most one non-empty TensorParallelMuon child"):
+        LayerWiseDistributedOptimizer(raw_optimizers, config)
+
+
+def test_layerwise_param_sync_subset_excludes_distopt_buckets():
+    """Forced pre-forward sync must leave sibling DistributedOptimizer buckets untouched."""
+
+    layerwise_param = SimpleNamespace(is_managed_by_layer_wise_optimizer=True)
+    distopt_param = SimpleNamespace(is_managed_by_layer_wise_optimizer=False)
+    layerwise_group = SimpleNamespace(buckets=[SimpleNamespace(params_list=[layerwise_param])])
+    distopt_group = SimpleNamespace(buckets=[SimpleNamespace(params_list=[distopt_param])])
+    calls = []
+    model_chunk = SimpleNamespace(
+        bucket_groups=[layerwise_group, distopt_group],
+        expert_parallel_bucket_groups=[],
+        _start_bucket_group_param_sync=lambda group, force_sync: calls.append((group, force_sync)),
+    )
+    optimizer = SimpleNamespace(model_chunks=[model_chunk])
+
+    LayerWiseDistributedOptimizer.start_param_sync_for_bucket_group_subset(
+        optimizer, force_sync=True
+    )
+
+    assert calls == [(layerwise_group, True)]
+
+
+def test_outer_chain_only_syncs_children_requiring_master_before_offload():
+    calls = []
+
+    def child(name, requires_sync):
+        return SimpleNamespace(
+            optimizer_state_offload_requires_pre_forward_param_sync=lambda: requires_sync,
+            start_param_sync_for_bucket_group_subset=lambda force_sync: calls.append(
+                (name, force_sync)
+            ),
+        )
+
+    optimizer = SimpleNamespace(
+        chained_optimizers=[child("layerwise", True), child("distopt", False)]
+    )
+    ChainedOptimizer.start_param_sync_for_bucket_group_subset(optimizer, force_sync=True)
+    assert calls == [("layerwise", True)]
+
+
+def test_layerwise_prefetches_single_managed_child_state():
+    """LayerWise prefetches its single managed child before the chained step."""
+
+    events = []
+
+    def child(name, managed):
+        return SimpleNamespace(
+            _optimizer_state_offloader=object() if managed else None,
+            prefetch_optimizer_master_weights_for_step=lambda: events.append(f"master:{name}"),
+            prefetch_optimizer_state_for_step=lambda: events.append(f"state:{name}"),
+            step_with_ready_grads=lambda: events.append(f"step:{name}") or True,
+        )
+
+    children = [child("a", False), child("b", True), child("c", False)]
+    optimizer = object.__new__(LayerWiseDistributedOptimizer)
+    optimizer.chained_optimizers = children
+    optimizer.config = SimpleNamespace(
+        chunked_optimizer_state_offload=True,
+        optimizer_state_offload_fraction=1.0,
+        overlap_param_gather_with_optimizer_step=False,
+    )
+    optimizer._managed_optimizer_state_offload_indices = (1,)
+
+    optimizer.prefetch_optimizer_state_for_gradient_finalization()
+    assert events == ["master:a", "master:b", "master:c", "state:b"]
+
+    events.clear()
+    assert optimizer._step()
+    assert events == ["state:b", "step:a", "step:b", "step:c"]
+
+
 @pytest.mark.skipif(
     int(os.getenv('WORLD_SIZE', '1')) == 1, reason="Multi-rank test requires WORLD_SIZE > 1"
 )
+@skip_layerwise_lts
 class TestLayerWiseOptimizer:
     """Test class for LayerWiseDistributedOptimizer with common setup code."""
 
@@ -82,6 +517,9 @@ class TestLayerWiseOptimizer:
         use_layer_wise=True,
         copy_from=None,
         use_param_layout=False,
+        chunked_optimizer_state_offload=False,
+        optimizer_state_offload_chunk_size_mb=0,
+        optimizer_state_offload_fraction=1.0,
     ):
         """Create model, DDP wrapper, and optimizer.
 
@@ -135,6 +573,9 @@ class TestLayerWiseOptimizer:
             clip_grad=clip_grad,
             muon_tp_mode="duplicated",
             use_layer_wise_distributed_optimizer=use_layer_wise,
+            chunked_optimizer_state_offload=chunked_optimizer_state_offload,
+            optimizer_state_offload_chunk_size_mb=optimizer_state_offload_chunk_size_mb,
+            optimizer_state_offload_fraction=optimizer_state_offload_fraction,
         )
 
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
@@ -298,6 +739,113 @@ class TestLayerWiseOptimizer:
                         raise AssertionError(
                             f"Parameter {name} differs between rank 0 and rank {i}. {str(e)}"
                         ) from None
+
+    def test_compact_muon_chunked_state_and_master_offload(self):
+        """Compact-layout Muon updates whole tensors while state and masters live on CPU."""
+
+        model, optimizer, _ = self.create_model_and_optimizer(
+            use_param_layout=True,
+            chunked_optimizer_state_offload=True,
+            optimizer_state_offload_chunk_size_mb=1,
+        )
+        reference_model, reference_optimizer, _ = self.create_model_and_optimizer(
+            use_param_layout=True, copy_from=model
+        )
+
+        layerwise_optimizer = next(
+            child
+            for child in optimizer.chained_optimizers
+            if isinstance(child, LayerWiseDistributedOptimizer)
+        )
+        managed_children = [
+            child
+            for child in layerwise_optimizer.chained_optimizers
+            if child._optimizer_state_offloader is not None
+        ]
+        # Whole-parameter compact layout can leave some DP ranks without a local Muon
+        # parameter. Those ranks legitimately have no LayerWise state offloader, but must
+        # continue through the distributed optimizer step with the ranks that do own one.
+        max_managed_children = torch.tensor(len(managed_children), dtype=torch.int, device='cuda')
+        torch.distributed.all_reduce(max_managed_children, op=torch.distributed.ReduceOp.MAX)
+        assert max_managed_children.item() > 0
+        if managed_children:
+            assert (
+                len(
+                    {id(child._optimizer_state_offloader._d2h_stream) for child in managed_children}
+                )
+                == 1
+            )
+            assert (
+                len(
+                    {id(child._optimizer_state_offloader._h2d_stream) for child in managed_children}
+                )
+                == 1
+            )
+
+        optimizer.offload_optimizer_state_for_forward()
+        optimizer.zero_grad()
+
+        for child in managed_children:
+            manager = child._optimizer_state_offloader
+            for param in manager.selected_params:
+                if any(
+                    id(param) == id(master)
+                    for group in child.fp32_from_float16_groups
+                    for master in group
+                ):
+                    assert param.device.type == 'cpu'
+
+        inputs = torch.randn(16, 80, dtype=torch.bfloat16, device='cuda')
+        model(inputs).sum().backward()
+        optimizer.prefetch_optimizer_state_for_gradient_finalization()
+        assert optimizer.step()[0]
+
+        reference_model(inputs).sum().backward()
+        assert reference_optimizer.step()[0]
+
+        optimizer.offload_optimizer_state_for_forward()
+        for child in managed_children:
+            manager = child._optimizer_state_offloader
+            for param in manager.selected_params:
+                for value in manager.optimizer.state[param].values():
+                    if isinstance(value, torch.Tensor) and value.numel() == param.numel():
+                        assert value.device.type == 'cpu'
+                if any(
+                    id(param) == id(master)
+                    for group in child.fp32_from_float16_groups
+                    for master in group
+                ):
+                    assert param.device.type == 'cpu'
+
+        for offloaded_param, reference_param in zip(
+            model.parameters(), reference_model.parameters()
+        ):
+            torch.testing.assert_close(offloaded_param, reference_param, rtol=1e-4, atol=1e-5)
+
+    def test_split_layerwise_and_distopt_share_offload_streams(self):
+        """Muon children and sibling Adam DistOpt serialize copies on one stream pair."""
+
+        _, optimizer, _ = self.create_model_and_optimizer(
+            use_param_layout=True,
+            chunked_optimizer_state_offload=True,
+            optimizer_state_offload_chunk_size_mb=1,
+        )
+        managers = []
+
+        def collect(current_optimizer):
+            manager = getattr(current_optimizer, '_optimizer_state_offloader', None)
+            if manager is not None:
+                managers.append(manager)
+            for child in getattr(current_optimizer, 'chained_optimizers', ()):
+                collect(child)
+
+        collect(optimizer)
+        max_manager_count = torch.tensor(len(managers), dtype=torch.int, device='cuda')
+        torch.distributed.all_reduce(max_manager_count, op=torch.distributed.ReduceOp.MAX)
+        assert max_manager_count.item() >= 2
+        if len(managers) >= 2:
+            assert len({id(manager.transfer_streams[0]) for manager in managers}) == 1
+            assert len({id(manager.transfer_streams[1]) for manager in managers}) == 1
 
     def test_get_grad_norm(self):
         """Test LayerWiseDistributedOptimizer gradient norm computation."""

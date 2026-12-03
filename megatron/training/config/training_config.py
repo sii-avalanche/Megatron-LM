@@ -4,7 +4,6 @@ from dataclasses import dataclass, field
 from typing import List, Literal, Optional
 
 
-
 @dataclass(kw_only=True)
 class TrainingConfig:
     """Configuration settings related to the training loop."""
@@ -18,7 +17,9 @@ class TrainingConfig:
     data-parallel-size. If this value is None, then use micro-batch-size * data-parallel-size
     as the global batch size. This choice will result in 1 for number of micro-batches."""
 
-    rampup_batch_size: list[int] | None = field(default=None, metadata={"argparse_meta": {"nargs": 3}})
+    rampup_batch_size: list[int] | None = field(
+        default=None, metadata={"argparse_meta": {"nargs": 3}}
+    )
     """Batch size ramp up with the following values: <start batch size>, <batch size increment>,
     <ramp-up samples>
     For example:
@@ -38,7 +39,6 @@ class TrainingConfig:
         step_batch_size_schedule = "0:768 250B:1536 500B:3072 750B:6144"
     Cannot be used together with decrease_batch_size_if_needed.
     """
-
 
     decrease_batch_size_if_needed: bool = False
     """If set, decrease batch size if microbatch_size * dp_size does not 
@@ -206,13 +206,30 @@ class SchedulerConfig:
     """number of samples to warmup learning rate over. Calculated at runtime from
     lr_warmup_fraction, lr_warmup_iters, or lr_warmup_samples.
     """
-    
-    override_opt_param_scheduler: bool = field(default=False, metadata={"argparse_meta": {"arg_names": ["--override-opt_param-scheduler", "--override-opt-param-scheduler"]}})
+
+    override_opt_param_scheduler: bool = field(
+        default=False,
+        metadata={
+            "argparse_meta": {
+                "arg_names": ["--override-opt_param-scheduler", "--override-opt-param-scheduler"]
+            }
+        },
+    )
     """Reset the values of the scheduler (learning rate, warmup iterations, minimum learning rate,
     maximum number of iterations, and decay style) from input arguments and ignore values from
     checkpoints. Note that all the above values will be reset."""
 
-    use_checkpoint_opt_param_scheduler: bool = field(default=False, metadata={"argparse_meta": {"arg_names": ["--use-checkpoint-opt_param-scheduler", "--use-checkpoint-opt-param-scheduler"]}})
+    use_checkpoint_opt_param_scheduler: bool = field(
+        default=False,
+        metadata={
+            "argparse_meta": {
+                "arg_names": [
+                    "--use-checkpoint-opt_param-scheduler",
+                    "--use-checkpoint-opt-param-scheduler",
+                ]
+            }
+        },
+    )
     """Use checkpoint to set the values of the scheduler (learning rate, warmup iterations,
     minimum learning rate, maximum number of iterations, and decay style) from checkpoint
     and ignore input arguments."""
@@ -328,7 +345,10 @@ class LoggerConfig:
     runtime_time_unit: str = "hours"
     """Time unit to use for time logging. """
 
-    barrier_with_L1_time: bool = field(default=True, metadata={"argparse_meta": {"arg_names": ["--no-barrier-with-level-1-timing"]}})
+    barrier_with_L1_time: bool = field(
+        default=True,
+        metadata={"argparse_meta": {"arg_names": ["--no-barrier-with-level-1-timing"]}},
+    )
     """If not disabled, use barrier with level 1 time measurements. Note that this is up to the user to
     make sure calling barrier with their timers will not result in hangs. This can happen if for
     example the user adds a level 1 timer that is not called by all ranks.
@@ -367,6 +387,27 @@ class LoggerConfig:
     save_config_filepath: str | None = None
     """If set, save the task configuration (ConfigContainer) to this file."""
 
+    moe_routing_trace_path: str | None = None
+    """Directory for MoE router decision traces (JSONL).  When set, a RouterTracer is initialized
+    at training start and hooks are registered on all TopKRouter modules.
+    Traces are written in the same format as inference traces so the analysis scripts under
+    tools/moe_routing work on both."""
+
+    moe_routing_trace_max_training_iters: int | None = None
+    """Maximum number of training iterations to trace.  Tracing stops
+    automatically after this many calls to advance_step().  Defaults
+    to tracing all iterations when moe_routing_trace_path is set.
+    (Inference uses --moe-routing-trace-max-inference-steps instead.)"""
+
+    moe_routing_trace_capture_logits: bool = False
+    """Capture pre-topk routing logits for each router call."""
+
+    moe_routing_trace_capture_hidden_states: bool = False
+    """Capture input hidden-state tensors for each router call."""
+
+    moe_routing_trace_dump_weights: bool = False
+    """Save router weight tensors to a .pt sidecar file."""
+
 
 @dataclass(kw_only=True)
 class CheckpointConfig:
@@ -375,7 +416,12 @@ class CheckpointConfig:
     save: str | None = None
     """Output directory to save checkpoints to."""
 
-    save_interval: int | None = field(default=None, metadata={"argparse_meta": {"arg_names": ["--save-interval", "--persistent-save-interval"]}})
+    save_interval: int | None = field(
+        default=None,
+        metadata={
+            "argparse_meta": {"arg_names": ["--save-interval", "--persistent-save-interval"]}
+        },
+    )
     """Number of iterations between persistent checkpoint saves."""
 
     save_params_interval: int | None = None
@@ -488,7 +534,15 @@ class CheckpointConfig:
     The legacy format was deprecated on Feb 13, 2024.
     """
 
-    fully_parallel_save: bool = field(default=True, metadata={"argparse_meta": {"arg_names": ["--no-ckpt-fully-parallel-save"], "dest": "ckpt_fully_parallel_save"}})
+    fully_parallel_save: bool = field(
+        default=True,
+        metadata={
+            "argparse_meta": {
+                "arg_names": ["--no-ckpt-fully-parallel-save"],
+                "dest": "ckpt_fully_parallel_save",
+            }
+        },
+    )
     """Disable applying full save parallelization across DP for distributed checkpoints.
     Depending on ckpt format might decrease the number of files in the checkpoint.
     Makes DistributedOptimizer checkpoint non-reshardable."""
@@ -518,10 +572,20 @@ class CheckpointConfig:
     subprocess. Useful on MNNVL systems where fabric resources are exhausted.
     Only applies with the nvrx async strategy."""
 
-    fully_parallel_load: bool = field(default=False, metadata={"argparse_meta": {"arg_names": ["--ckpt-fully-parallel-load"], "dest": "ckpt_fully_parallel_load"}})
+    fully_parallel_load: bool = field(
+        default=False,
+        metadata={
+            "argparse_meta": {
+                "arg_names": ["--ckpt-fully-parallel-load"],
+                "dest": "ckpt_fully_parallel_load",
+            }
+        },
+    )
     """Apply full load parallelization across DP for distributed checkpoints."""
 
-    ckpt_fully_parallel_load_exchange_algo: Literal["broadcast", "gather_rounds", "gather_object"] = "broadcast"
+    ckpt_fully_parallel_load_exchange_algo: Literal[
+        "broadcast", "gather_rounds", "gather_object"
+    ] = "broadcast"
     """Algorithm for fully parallel load of distributed checkpoints.
     "broadcast"(default): Broadcast the checkpoint from rank 0 to all other ranks.
     "gather_rounds": Gather the checkpoint from all ranks in rounds.
@@ -599,8 +663,10 @@ class CheckpointConfig:
     def __post_init__(self):
         from megatron.training.utils import has_nvrx_checkpointing_async_support
 
-        assert self.async_strategy in ["nvrx", "mcore"], \
-            f"async_strategy {self.async_strategy} is not supported. Available strategies: nvrx, mcore."
+        assert self.async_strategy in [
+            "nvrx",
+            "mcore",
+        ], f"async_strategy {self.async_strategy} is not supported. Available strategies: nvrx, mcore."
 
         if not self.async_save:
             self.async_strategy = "mcore"
@@ -616,8 +682,9 @@ class CheckpointConfig:
             )
 
         if self.verify_integrity:
-            assert self.ckpt_format == "torch_dist", \
-                f"`verify_integrity` is only supported with torch_dist checkpoint format."
+            assert (
+                self.ckpt_format == "torch_dist"
+            ), f"`verify_integrity` is only supported with torch_dist checkpoint format."
 
 
 @dataclass(kw_only=True)
@@ -662,17 +729,18 @@ class TokenizerConfig:
     tokenizer_model: str = None
     """Path to the tokenizer model."""
 
-    metadata_path: str | None = field(default=None, metadata={"argparse_meta": {"arg_names": ["--tokenizer-metadata"]}})
+    metadata_path: str | None = field(
+        default=None, metadata={"argparse_meta": {"arg_names": ["--tokenizer-metadata"]}}
+    )
     """Path to the tokenizer metadata file in json format."""
 
-    special_tokens: Optional[list[str]] = field(default=None, metadata={"argparse_meta": {"arg_names": ["--tokenizer-special-tokens"]}})
+    special_tokens: Optional[list[str]] = field(
+        default=None, metadata={"argparse_meta": {"arg_names": ["--tokenizer-special-tokens"]}}
+    )
     """List of special tokens. For TikTokenizer needs to have 
     ["<unk>", "<s>", "</s>", "<mask>", "<pad>", "<cls>", "<sep>"]"""
 
-    tiktoken_pattern: Literal[
-        "v1",
-        "v2",
-    ] = None
+    tiktoken_pattern: Literal["v1", "v2"] = None
     """Which tiktoken pattern to use. Options: [v1, v2]"""
 
     tiktoken_num_special_tokens: int = 1000

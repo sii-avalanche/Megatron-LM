@@ -1,12 +1,14 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import asyncio
+import functools
 from typing import Any
 
 import numpy as np
 from tqdm.asyncio import tqdm
 
 from ..inference import (
+    InferenceRequest,
     InferenceResponse,
     LLMChatMessage,
     ReturnsRaw,
@@ -18,6 +20,7 @@ from .api import (
     EvaluationResponse,
     GroupedRolloutGenerator,
     GroupedRolloutRequest,
+    GroupRolloutParams,
     RewardEvaluationResult,
     Rollout,
     RolloutGenerator,
@@ -43,9 +46,7 @@ class RewardOnlyAgent(RolloutGenerator, GroupedRolloutGenerator, PassAtEvaluatio
         """Return validation or train dataset."""
         raise NotImplementedError("Derived class must implement get_dataset.")
 
-    async def get_reward(
-        self, response: str, golden: Any, finish_reason: str
-    ) -> float:
+    async def get_reward(self, response: str, golden: Any, finish_reason: str) -> float:
         """Given the LLM response and the golden data, provide a reward."""
         raise NotImplementedError("Derived class must implement get_reward")
 
@@ -83,8 +84,11 @@ class RewardOnlyAgent(RolloutGenerator, GroupedRolloutGenerator, PassAtEvaluatio
 
         return prompts[start_idx:end_idx]
 
-    async def rollout_from_response(
-        self, request: RolloutRequest, response: InferenceResponse, golden: Any
+    async def _rollout_from_response(
+        self,
+        request: RolloutRequest | GroupedRolloutRequest,
+        response: InferenceResponse,
+        golden: Any,
     ) -> Rollout:
         assert isinstance(
             request.inference_interface, ReturnsRaw
@@ -123,23 +127,26 @@ class RewardOnlyAgent(RolloutGenerator, GroupedRolloutGenerator, PassAtEvaluatio
 
         return rollout
 
-    async def rollout(self, request: RolloutRequest) -> Rollout:
-
-        prompt, golden = await self.get_prompt(validation=request.validation)
-
-        inference_request = request.inference_interface.prepare_request(
-            prompt, request.generation_args
-        )
-
-        response = await request.inference_interface.agenerate(inference_request)
-
-        return await self.rollout_from_response(request, response, golden)
-
-    async def group_rollout(
+    async def get_rollout_response(
         self,
-        request: GroupedRolloutRequest,
-        submission_gate: asyncio.Semaphore | None = None,
-    ) -> list[Rollout]:
+        request: RolloutRequest | GroupedRolloutRequest | EvaluationRequest,
+        inference_request: InferenceRequest,
+    ) -> InferenceResponse:
+        return await request.inference_interface.agenerate(inference_request)
+
+    async def get_reward_rollouts(self, request: RolloutRequest) -> list[Rollout]:
+        assert isinstance(
+            request.inference_interface, ReturnsRaw
+        ), "InferenceInterface must support raw_text return to provide rollouts."
+
+        async def _single_rollout() -> Rollout:
+            params = await self.prepare_group_rollout(request)
+            response = await self.get_rollout_response(request, params.inference_request)
+            return await params.build_rollout(response)
+
+        return list(await asyncio.gather(*[_single_rollout() for _ in range(request.num_rollouts)]))
+
+    async def prepare_group_rollout(self, request: GroupedRolloutRequest) -> GroupRolloutParams:
 
         prompt, golden = await self.get_prompt(validation=request.validation)
 
@@ -147,15 +154,10 @@ class RewardOnlyAgent(RolloutGenerator, GroupedRolloutGenerator, PassAtEvaluatio
             prompt, request.generation_args
         )
 
-        async def generate_one():
-            if submission_gate is None:
-                response = await request.inference_interface.agenerate(inference_request)
-            else:
-                async with submission_gate:
-                    response = await request.inference_interface.agenerate(inference_request)
-            return await self.rollout_from_response(request, response, golden)
-
-        return await asyncio.gather(*[generate_one() for _ in range(request.rollouts_per_group)])
+        return GroupRolloutParams(
+            inference_request=inference_request,
+            build_rollout=functools.partial(self._rollout_from_response, request, golden=golden),
+        )
 
     async def _evaluation(
         self, prompt: str, golden: Any, request: EvaluationRequest
@@ -165,7 +167,7 @@ class RewardOnlyAgent(RolloutGenerator, GroupedRolloutGenerator, PassAtEvaluatio
             prompt, request.generation_args
         )
 
-        response = await request.inference_interface.agenerate(inference_request)
+        response = await self.get_rollout_response(request, inference_request)
         response_text = response.response.content
 
         result = RewardEvaluationResult(

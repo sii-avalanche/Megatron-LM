@@ -14,7 +14,7 @@
 
 import logging
 import random
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple, Type
 
 try:
     import einops
@@ -69,6 +69,7 @@ class FullyShardedDataParallel(_BaseDataParallel):
     _MODULE_TYPE_REGISTRY: Dict[str, set] = {
         "column": {
             "ColumnParallelLinear",
+            "LinearCrossEntropyModule",
             "TEColumnParallelLinear",
             "TELayerNormColumnParallelLinear",
             "TEColumnParallelGroupedLinear",
@@ -88,8 +89,25 @@ class FullyShardedDataParallel(_BaseDataParallel):
             # Other non-parallel modules
             "IdentityOp",
             "TopKRouter",
+            "HyperConnectionModule",
         },
     }
+
+    @staticmethod
+    def _fine_grained_recurse_module_types(
+        config: TransformerConfig, ddp_config: DistributedDataParallelConfig
+    ) -> Tuple[Type[nn.Module], ...]:
+        """Module classes needing ``parameters(recurse=True)`` for fine-grained hooks."""
+        if (
+            config.overlap_moe_expert_parallel_comm
+            and ddp_config.data_parallel_sharding_strategy == "optim_grads_params"
+        ):
+            # Lazy import to avoid circular chain.
+            from megatron.core.transformer.moe.experts import TEGroupedMLP
+            from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
+
+            return (TEGroupedMLP, SharedExpertMLP)
+        return ()
 
     def __init__(
         self,
@@ -117,17 +135,8 @@ class FullyShardedDataParallel(_BaseDataParallel):
         )
         self.mp_policy = MixedPrecisionPolicy(
             main_params_dtype=ddp_config.megatron_fsdp_main_params_dtype,
-            # Grandfathered Argument: grad_reduce_in_fp32
-            main_grads_dtype=(
-                torch.float32
-                if ddp_config.grad_reduce_in_fp32
-                else ddp_config.megatron_fsdp_main_grads_dtype
-            ),
-            grad_comm_dtype=(
-                torch.float32
-                if ddp_config.grad_reduce_in_fp32
-                else ddp_config.megatron_fsdp_grad_comm_dtype
-            ),
+            main_grads_dtype=ddp_config.megatron_fsdp_main_grads_dtype,
+            grad_comm_dtype=ddp_config.megatron_fsdp_grad_comm_dtype,
         )
         log_single_rank(
             logger,
@@ -210,6 +219,9 @@ class FullyShardedDataParallel(_BaseDataParallel):
                 enable_fine_grained_param_gather_backward_hook=(
                     config.overlap_moe_expert_parallel_comm
                     and ddp_config.data_parallel_sharding_strategy == "optim_grads_params"
+                ),
+                fine_grained_recurse_module_types=self._fine_grained_recurse_module_types(
+                    config, ddp_config
                 ),
             ),
         )
@@ -471,6 +483,29 @@ class FullyShardedDataParallel(_BaseDataParallel):
             broadcast_list = [None]
         torch.distributed.broadcast_object_list(broadcast_list, group=self.tp_group, group_src=0)
         _load_rng_state_dict(broadcast_list[0])
+
+
+# Name compatibility with upstream Megatron-Core (NVIDIA/Megatron-LM#5865), which split
+# Megatron-FSDP into ``FullyShardedDataParallelV1`` (this implementation) and
+# ``FullyShardedDataParallelV2`` and turned ``FullyShardedDataParallel`` into a factory.
+# Callers written against upstream, such as Megatron-Bridge's ``unwrap_model``, import both
+# names from this module. ``miles-main`` keeps ``FullyShardedDataParallel`` as the v1 class
+# (nothing here selects v2) and does not carry the v2 implementation.
+FullyShardedDataParallelV1 = FullyShardedDataParallel
+
+
+class FullyShardedDataParallelV2(_BaseDataParallel):
+    """Placeholder for Megatron-FSDP v2 (NVIDIA/Megatron-LM#5865), which is not ported.
+
+    The class exists so that upstream-style ``isinstance`` checks import and evaluate to
+    ``False``; constructing it raises.
+    """
+
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "Megatron-FSDP v2 (NVIDIA/Megatron-LM#5865) is not ported to miles-main; "
+            "use FullyShardedDataParallel (FullyShardedDataParallelV1)."
+        )
 
 
 def _get_hsdp_tp_mesh(outer_fsdp_dp_group, dp_cp_group, tp_group, ep_size=1):

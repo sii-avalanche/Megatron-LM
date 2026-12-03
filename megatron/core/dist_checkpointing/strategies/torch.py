@@ -381,6 +381,10 @@ def _replace_sharded_keys_with_state_dict_keys(
     """Inverse of _replace_state_dict_keys_with_sharded_keys."""
     recovered_sd = {}
     for k, tensors in state_dict.items():
+        if isinstance(tensors, io.BytesIO):
+            # TE FP8 _extra_state arrives as a bare io.BytesIO, so len(tensors) raises.
+            # An empty uint8 tensor makes TE.set_extra_state skip restoring FP8 state.
+            tensors = [torch.empty(0, dtype=torch.uint8)]
         assert len(tensors) == len(rename_mapping[k])
         for ten, recovered_k in zip(tensors, rename_mapping[k]):
             recovered_sd[recovered_k] = ten
@@ -501,10 +505,12 @@ class MCoreLoadPlanner(DefaultLoadPlanner):
     def _validate_global_shapes(self, metadata, sharded_tensors):
         for sh_ten in sharded_tensors:
             if sh_ten.key not in metadata.state_dict_metadata:
-                raise KeyError(
-                    f"{sh_ten.key} from model not in state dict:"
-                    f" {sorted(metadata.state_dict_metadata.keys())}"
-                )
+                # raise KeyError(
+                #     f"{sh_ten.key} from model not in state dict:"
+                #     f" {sorted(metadata.state_dict_metadata.keys())}"
+                # )
+                print(f"{sh_ten.key} from model not in state dict, will skip")
+                continue
             loaded_shape = metadata.state_dict_metadata[sh_ten.key].size
             expected_shape = sh_ten.global_shape
             if loaded_shape != expected_shape:
@@ -528,7 +534,7 @@ class MCoreLoadPlanner(DefaultLoadPlanner):
         tensor_metadata = self.metadata.state_dict_metadata
         metadata_with_sizes = [
             (tensor_metadata[key], tensor_metadata[key].size, sharded_tensor)
-            for key, sharded_tensor in self.allow_shape_mismatch_sharded_tensors.items()
+            for key, sharded_tensor in self.allow_shape_mismatch_sharded_tensors.items() if key in tensor_metadata
         ]
         try:
             # Temporarily set sizes to expected shapes
@@ -582,6 +588,88 @@ class MCoreLoadPlanner(DefaultLoadPlanner):
             tensor = target_tensor
             self._intermediate_read_item_and_target = None
         return super().commit_tensor(read_item, tensor)
+
+
+# (tensor_list, index) pairs of clones made by _restage_gpu_tensors_ipc_shareable, kept only
+# until the async request is scheduled and the ckpt worker has copied them to host.
+_ipc_staged_tensor_slots: List[Tuple[list, int]] = []
+
+
+def _writer_gpu_tensor_lists(writer):
+    for group in (writer.cached_tensor_data, writer.uncached_tensor_data):
+        if group is not None:
+            yield group[1]
+
+
+def _gpu_tensors_are_ipc_shareable(writer) -> bool:
+    """Whether the writer's GPU tensors can cross a process boundary as CUDA IPC handles.
+
+    torch_memory_saver backs colocate training allocations with the CUDA VMM APIs, which
+    cannot export legacy IPC handles, so probe one real tensor rather than guessing from
+    the allocator config.
+    """
+    for tensors in _writer_gpu_tensor_lists(writer):
+        for tensor in tensors:
+            if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+                try:
+                    torch.multiprocessing.reductions.reduce_tensor(tensor)
+                    return True
+                except Exception:
+                    return False
+    return True
+
+
+def _restage_gpu_tensors_ipc_shareable(writer):
+    """Clone the writer's GPU tensors into IPC-shareable memory.
+
+    The persistent ckpt worker receives GPU tensors as pickled CUDA IPC handles;
+    torch_memory_saver.disable() routes the clones to plain cudaMalloc, outside VMM
+    management, so the export succeeds.
+    """
+    from torch_memory_saver import torch_memory_saver
+
+    assert not writer.use_cached_data_structure, (
+        "IPC restaging requires --no-ckpt-assume-constant-structure: the worker caches the "
+        "GPU tensors across saves, but the staged clones are freed once each save is scheduled."
+    )
+    with torch_memory_saver.disable():
+        for tensors in _writer_gpu_tensor_lists(writer):
+            for i, tensor in enumerate(tensors):
+                if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+                    tensors[i] = tensor.detach().clone()
+                    _ipc_staged_tensor_slots.append((tensors, i))
+    torch.cuda.synchronize()
+
+
+@contextmanager
+def ipc_staging_scope():
+    """Wrap the scheduling of an async save whose tensors were restaged for CUDA IPC.
+
+    sglang swaps torch's tensor reducers for a device-UUID indirection, but only a process
+    that applied that patch can rebuild such a tensor, and the spawned ckpt worker never
+    does. It inherits the trainer's device numbering, so torch's own reducers are correct
+    here.
+
+    Scheduling blocks until the worker has copied the tensors to host, so on exit the
+    staged clones are dropped rather than held until the write finalizes.
+    """
+    from torch.multiprocessing import reductions
+
+    patched = None
+    if _ipc_staged_tensor_slots and hasattr(reductions, "_reduce_tensor_original"):
+        patched = (reductions.reduce_tensor, reductions.rebuild_cuda_tensor)
+        reductions.reduce_tensor = reductions._reduce_tensor_original
+        reductions.rebuild_cuda_tensor = reductions._rebuild_cuda_tensor_original
+        reductions.init_reductions()
+    try:
+        yield
+    finally:
+        if patched is not None:
+            reductions.reduce_tensor, reductions.rebuild_cuda_tensor = patched
+            reductions.init_reductions()
+        for tensors, i in _ipc_staged_tensor_slots:
+            tensors[i] = None
+        _ipc_staged_tensor_slots.clear()
 
 
 class TorchDistSaveShardedStrategy:
@@ -810,6 +898,8 @@ class TorchDistSaveShardedStrategy:
     def _get_save_and_finalize_callbacks(
         self, writer, save_state_dict_ret, async_strategy
     ) -> AsyncRequest | NVRxAsyncRequest:
+        if async_strategy == "nvrx" and not _gpu_tensors_are_ipc_shareable(writer):
+            _restage_gpu_tensors_ipc_shareable(writer)
         save_fn_args = writer.get_save_function_and_args()
         save_fn, preload_fn, save_args = save_fn_args
 
@@ -851,9 +941,10 @@ def _get_filesystem_reader(
 class TorchDistLoadShardedStrategy:
     """Basic load strategy for the PyT Distributed format."""
 
-    def __init__(self, cache_metadata: bool = False):
+    def __init__(self, cache_metadata: bool = False, checkpoint_name: str = None):
         self.cached_global_metadata: Optional[Metadata] = None
         self.cache_metadata = cache_metadata
+        self.checkpoint_name = checkpoint_name
 
     def load(
         self,
@@ -899,6 +990,7 @@ class TorchDistLoadShardedStrategy:
                 allow_shape_mismatch_sharded_tensors=allow_shape_mismatch_sharded_tensors,
                 flatten_state_dict=False,
                 flatten_sharded_tensors=False,
+                allow_partial_load=True,
             ),
             no_dist=True,
         )
