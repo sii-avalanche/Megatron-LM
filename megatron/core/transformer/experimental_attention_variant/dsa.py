@@ -257,6 +257,23 @@ def _validate_nonpacked_cp_uniform_length(
         )
 
 
+_HADAMARD_CACHE: dict[tuple[int, torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _get_hadamard_matrix(dim: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = (dim, device, dtype)
+    mat = _HADAMARD_CACHE.get(key)
+    if mat is None:
+        if dim <= 0 or (dim & (dim - 1)) != 0:
+            raise ValueError(f"Hadamard rotation requires a power-of-two dimension, got {dim}")
+        h = torch.tensor([[1.0]], dtype=torch.float32, device=device)
+        while h.shape[0] < dim:
+            h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+        mat = h.to(dtype=dtype).contiguous()
+        _HADAMARD_CACHE[key] = mat
+    return mat
+
+
 def rotate_activation(x: torch.Tensor) -> torch.Tensor:
     """Apply Hadamard rotation activation.
     Reference:
@@ -271,9 +288,12 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
     assert (
         x.dtype == torch.bfloat16
     ), f"rotate_activation only support bf16 input, but got {x.dtype}"
-    assert hadamard_transform is not None, "fast_hadamard_transform is not installed."
     hidden_size = x.size(-1)
-    return hadamard_transform(x, scale=hidden_size**-0.5)
+    scale = hidden_size**-0.5
+    if hadamard_transform is not None:
+        return hadamard_transform(x, scale=scale)
+    h_mat = _get_hadamard_matrix(hidden_size, x.device, x.dtype)
+    return (torch.nn.functional.linear(x, h_mat).float() * scale).to(x.dtype)
 
 
 class DSAIndexerLossLoggingHelper:

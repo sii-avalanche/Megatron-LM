@@ -760,7 +760,41 @@ def _ensure_flash_mla():
             "Install from https://github.com/deepseek-ai/FlashMLA/tree/nv_dev "
             "so that `from flash_mla import flash_mla_sparse_fwd` succeeds."
         ) from e
-    _flash_mla_sparse_fwd = _fwd
+
+    import inspect
+
+    _sig_params = inspect.signature(_fwd).parameters
+    if "use_legacy" in _sig_params and "indexer_topk" not in _sig_params:
+
+        def _adapted_flash_mla_sparse_fwd(
+            q: Tensor,
+            kv: Tensor,
+            indices: Tensor,
+            softmax_scale: float,
+            d_v: int = 512,
+            attn_sink: Optional[Tensor] = None,
+            topk_length: Optional[Tensor] = None,
+            indexer_topk: int = 0,
+        ):
+            if indexer_topk > 0:
+                raise NotImplementedError(
+                    "Installed sgl-flash-mla flash_mla_sparse_fwd does not support indexer_topk > 0"
+                )
+            use_legacy = q.is_cuda and torch.cuda.get_device_capability(q.device)[0] < 10
+            return _fwd(
+                q,
+                kv,
+                indices,
+                softmax_scale,
+                d_v=d_v,
+                attn_sink=attn_sink,
+                topk_length=topk_length,
+                use_legacy=use_legacy,
+            )
+
+        _flash_mla_sparse_fwd = _adapted_flash_mla_sparse_fwd
+    else:
+        _flash_mla_sparse_fwd = _fwd
 
 
 @lru_cache(maxsize=1)
@@ -1736,6 +1770,7 @@ def _indexer_topk_core(
     compact_workspace: BSHDCompactIndexerWorkspace | THDCompactIndexerWorkspace | None = None,
     precision: str = "bf16",
     deterministic: bool = False,
+    need_scores: bool = True,
 ) -> Tuple[Tensor, Tensor, Optional[Tensor], Optional[Tensor]]:
     """Layout-agnostic core for :func:`indexer_topk`.
 
@@ -2006,6 +2041,83 @@ def _indexer_topk_core(
         return (topk_indices.view(b, sq, topk), topk_length.view(b, sq), None, compact_softmax)
 
     if is_thd:
+        total_q_rows = int(q.shape[0])
+        sk = int(max_seqlen_kv)
+        # On Hopper (SM90) where compact Top-K is unavailable, dense fp32 scoring
+        # materializes (total_q_rows, max_seqlen_kv). At 1M context (sk=262,146)
+        # with CP=64 (total_q_rows=16,384) or CP=128 (total_q_rows=8,192),
+        # total_q_rows * sk exceeds 2^31-1 (overflowing signed int32 linear
+        # indexing in CUDA/Triton kernels) and allocates up to 17.2 GiB of
+        # transient fp32 memory. When caller does not need dense scores
+        # (indexer_topk), row-chunk Q into <= ~1 GiB slices (<= 2.85e8 << 2^31).
+        _MAX_INDEXER_CHUNK_SCORE_ELEMS = 285_212_672
+        if (
+            not need_scores
+            and total_q_rows > 1
+            and total_q_rows * sk > _MAX_INDEXER_CHUNK_SCORE_ELEMS
+        ):
+            raw_chunk = max(1, _MAX_INDEXER_CHUNK_SCORE_ELEMS // max(1, sk))
+            chunk_rows = (raw_chunk // 128) * 128 if raw_chunk >= 128 else raw_chunk
+            chunk_rows = min(total_q_rows, chunk_rows)
+            if chunk_rows > FUSED_INDEXER_MAX_SAFE_ROWS:
+                warn_fused_indexer_row_limit_once(chunk_rows, logger=logging.getLogger(__name__))
+            k_3d = k.unsqueeze(1)
+            topk_k = min(topk, sk)
+            out_topk_indices = torch.empty((total_q_rows, topk), dtype=torch.int32, device=device)
+            out_topk_length = torch.empty((total_q_rows,), dtype=torch.int32, device=device)
+            orig_q_starts = cu_seqlens_q[:-1]
+            for q_start in range(0, total_q_rows, chunk_rows):
+                q_end = min(q_start + chunk_rows, total_q_rows)
+                sub_rows = q_end - q_start
+                q_sub = q[q_start:q_end]
+                w_sub = w[q_start:q_end]
+                sub_cu_q = (
+                    (cu_seqlens_q.clamp(min=q_start, max=q_end) - q_start)
+                    .to(torch.int32)
+                    .contiguous()
+                )
+                sub_q_lens = sub_cu_q[1:] - sub_cu_q[:-1]
+                shift_q = (
+                    orig_q_starts.clamp(min=q_start, max=q_end) - orig_q_starts
+                ).to(torch.int32)
+                if q_causal_offsets is not None:
+                    sub_offsets = (
+                        torch.where(sub_q_lens > 0, q_causal_offsets + shift_q, 0)
+                        .to(torch.int32)
+                        .contiguous()
+                    )
+                else:
+                    sub_offsets = (
+                        torch.where(sub_q_lens > 0, shift_q, 0).to(torch.int32).contiguous()
+                    )
+                scores_sub = _DSA.indexer_forward_wrapper(
+                    q_sub,
+                    k_3d,
+                    w_sub,
+                    ratio=ratio,
+                    cu_seqlens_q=sub_cu_q,
+                    cu_seqlens_k=cu_seqlens_kv,
+                    max_seqlen_q=min(int(max_seqlen_q), sub_rows),
+                    max_seqlen_k=sk,
+                    q_causal_offsets=sub_offsets,
+                )["scores"].contiguous()
+                seq_lens_sub = thd_indexer_kernels.build_seq_lens(
+                    sub_cu_q, cu_seqlens_kv, sub_rows, ratio, sub_offsets
+                )
+                if deterministic:
+                    cand_sub = _stable_topk_indices(scores_sub, seq_lens_sub, topk_k)
+                else:
+                    cand_sub = _DSA.indexer_top_k_wrapper(
+                        scores_sub, seq_lens_sub, top_k=topk_k, next_n=1, return_val=False
+                    )["indices"]
+                san_idx_sub, san_len_sub = thd_indexer_kernels.sanitize_topk(
+                    cand_sub, scores_sub, seq_lens_sub, output_width=topk
+                )
+                out_topk_indices[q_start:q_end].copy_(san_idx_sub)
+                out_topk_length[q_start:q_end].copy_(san_len_sub)
+                del scores_sub, seq_lens_sub, cand_sub, san_idx_sub, san_len_sub
+            return out_topk_indices, out_topk_length, None, None
+
         # Kernel wants k as 3-D ``(total_k, h_kv, idx_hd)``.
         forward_kwargs = dict(
             cu_seqlens_q=cu_seqlens_q,
@@ -2015,7 +2127,6 @@ def _indexer_topk_core(
         )
         if q_causal_offsets is not None:
             forward_kwargs["q_causal_offsets"] = q_causal_offsets
-        total_q_rows = int(q.shape[0])
         if total_q_rows > FUSED_INDEXER_MAX_SAFE_ROWS:
             # Warn only after validation and backend resolution, immediately before
             # an affected fused invocation. Invalid/no-op calls must not consume the
@@ -2026,7 +2137,6 @@ def _indexer_topk_core(
         ]  # (total_q, max_seqlen_kv) fp32, -inf on masked positions
         # Defensive contiguify (wrapper may return a stride-padded slice).
         scores_flat = scores.contiguous()
-        sk = int(max_seqlen_kv)
         total_q = q.shape[0]
 
         seq_lens = thd_indexer_kernels.build_seq_lens(
@@ -2185,6 +2295,7 @@ def indexer_topk(
         compact_workspace=compact_workspace,
         precision=precision,
         deterministic=deterministic,
+        need_scores=False,
     )
     if return_softmax:
         return topk_indices, topk_length, compact_softmax
@@ -3269,7 +3380,12 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
         bwd_loss_coeff = loss_coeff * total_q / loss_divisor
         unit_grad_loss = torch.ones((), device=query.device, dtype=torch.float32)
 
-        if sparse_loss:
+        if loss_coeff <= 0:
+            indexer_loss = torch.zeros((), device=query.device, dtype=torch.float32)
+            saved_grad_q_indexer = torch.zeros_like(q_indexer)
+            saved_grad_k_indexer = torch.zeros_like(k_indexer)
+            saved_grad_weights = torch.zeros_like(weights)
+        elif sparse_loss:
             indexer_topk_idxs_for_loss = indexer_topk_idxs
             if q_padding_mask is not None:
                 indexer_topk_idxs_for_loss = indexer_topk_idxs.masked_fill(
@@ -3416,10 +3532,6 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
             if q_padding_mask is not None:
                 saved_grad_q_indexer[q_padding_mask] = 0
                 saved_grad_weights[q_padding_mask] = 0
-        else:
-            saved_grad_q_indexer = torch.zeros_like(q_indexer)
-            saved_grad_k_indexer = torch.zeros_like(k_indexer)
-            saved_grad_weights = torch.zeros_like(weights)
 
         if cp_group is not None:
             if local_k_indexer is None or local_compressed_kv is None:

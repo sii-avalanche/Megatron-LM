@@ -864,6 +864,8 @@ def _unfused_indexer_sparse_attn_from_topk(
             "the caller must apply it to the returned output."
         )
     output = unfused_compressed_sparse_attn(query, kv_full, attn_sink, topk_indices, softmax_scale)
+    if float(loss_coeff) <= 0.0:
+        return output, query.new_zeros((), dtype=torch.float32)
 
     total_q, np_, hn = query.shape
     cu_seqlens_q, cu_seqlens_k, q_causal_offsets = indexer_layout
@@ -2258,7 +2260,11 @@ class CompressedSparseAttention(MegatronModule):
                     .expand(b, -1, -1)
                 )  # [b, sq, n_compressed]
 
-                if self.training and torch.is_grad_enabled():
+                if (
+                    self.training
+                    and torch.is_grad_enabled()
+                    and (self.config.dsa_indexer_loss_coeff or 0.0) > 0
+                ):
                     q_indexer, k_indexer, weights_indexer = self.indexer.forward_before_topk(
                         x_det, qr_det, packed_seq_params
                     )
@@ -2635,6 +2641,7 @@ class CompressedSparseAttention(MegatronModule):
         max_seqlen_q: int,
         max_seqlen_compressed_idx: int,
         packed_seq_params: PackedSeqParams,
+        replayed_topk: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """PyTorch fallback path for THD (no fused kernels).
 
@@ -2650,7 +2657,13 @@ class CompressedSparseAttention(MegatronModule):
                 x_det = x.detach()
                 qr_det = qr.detach()
 
-                if self.training and torch.is_grad_enabled():
+                if replayed_topk is not None:
+                    topk_indices_cmp = replayed_topk
+                elif (
+                    self.training
+                    and torch.is_grad_enabled()
+                    and (self.config.dsa_indexer_loss_coeff or 0.0) > 0
+                ):
                     q_indexer, k_indexer, weights_indexer, cu_seqlens_compressed_idx = (
                         self.indexer.forward_before_topk(x_det, qr_det, packed_seq_params)
                     )
@@ -2885,6 +2898,15 @@ class CompressedSparseAttention(MegatronModule):
                 deterministic=self.config.deterministic_mode,
             )
 
+        return self._attend_selected_thd(
+            query, kv_full_thd, compressed_base, compressed_rows, total_q,
+            cu_seqlens_q, cu_seqlens_compressed, topk_indices_cmp, out_rope,
+        )
+
+    def _attend_selected_thd(
+        self, query, kv_full_thd, compressed_base, compressed_rows, total_q,
+        cu_seqlens_q, cu_seqlens_compressed, topk_indices_cmp, out_rope,
+    ):
         # ``build_attention_indices`` has two output layouts. Its default puts
         # window ids first and returns the list already compacted with a
         # ``topk_length``. Its indexer-loss layout puts the compressed ids
@@ -3139,7 +3161,20 @@ class CompressedSparseAttention(MegatronModule):
                 x, boundary_hidden, cu_seqlens, global_start, cp_size, ratio
             )
 
-            if indexer is not None:
+            need_indexer_loss_rs_edges = (
+                training_with_grad and indexer_loss_coeff > 0 and self.use_fused_kernels
+            )
+            replay_selection = getattr(self, "replay_compressed_selection", None)
+            replayed_cp_topk = (
+                replay_selection()
+                if (indexer is not None and indexer_loss_coeff <= 0 and replay_selection is not None)
+                else None
+            )
+
+            if indexer is not None and replayed_cp_topk is not None:
+                if x.shape[1] != 1:
+                    raise RuntimeError(f"DSv4 THD CP indexer expects bsz=1, got {x.shape[1]}.")
+            elif indexer is not None:
                 # ---- Step 4: optional indexer compressed path -----------------
                 indexer_x, indexer_qr = x.detach(), qr.detach()
                 if indexer_x.shape[1] != 1:
@@ -3189,10 +3224,11 @@ class CompressedSparseAttention(MegatronModule):
                 # compressor and indexer projection branches. Their newer
                 # backward nodes can then run while Indexer-K RS completes.
                 # The unfused and inference paths simply never consume it.
-                local_k_indexer_grad_edge, indexer_k_rs_state = defer_reduce_scatter_wait(
-                    indexer_compressed_local.squeeze(1),
-                    "dsv4_cp_indexer_k_reduce_scatter_consumer_wait",
-                )
+                if need_indexer_loss_rs_edges:
+                    local_k_indexer_grad_edge, indexer_k_rs_state = defer_reduce_scatter_wait(
+                        indexer_compressed_local.squeeze(1),
+                        "dsv4_cp_indexer_k_reduce_scatter_consumer_wait",
+                    )
                 # Launch before the attention compressor and local indexer
                 # projections so NCCL can overlap with both independent paths.
                 nvtx_range_push("dsv4_cp_indexer_k_all_gather_launch")
@@ -3213,14 +3249,34 @@ class CompressedSparseAttention(MegatronModule):
                 pre_grouped_cu_seqlens_compressed=local_cu_seqlens_compressed,
             )
             nvtx_range_pop("dsv4_cp_attention_kv_compressor")
-            if indexer is not None:
+            if indexer is not None and replayed_cp_topk is not None:
+                if replayed_cp_topk.shape != (l_local, indexer.index_topk):
+                    raise ValueError(
+                        f"Invalid CP indexer replay shape {tuple(replayed_cp_topk.shape)}, "
+                        f"expected {(l_local, indexer.index_topk)}"
+                    )
+                has_compressed_candidates = (
+                    int(indexer.index_topk) > 0
+                    and seq_to_rank_row is not None
+                    and seq_to_rank_row.shape[0] > 0
+                    and int(max_seqlen_q) // int(ratio) > 0
+                )
+                if has_compressed_candidates:
+                    compressed_topk = replayed_cp_topk.to(device=x.device, dtype=torch.int32)
+                compressed_kv_rank_major = gather_from_sequence_parallel_region(
+                    compressed_kv_local.squeeze(1), group=cp_group
+                )
+            elif indexer is not None:
                 # Create this edge before the independent indexer projection
                 # nodes. Autograd then executes those newer backward nodes
                 # before this edge waits for the compressed-KV RS.
-                local_compressed_kv_grad_edge, compressed_kv_rs_state = defer_reduce_scatter_wait(
-                    compressed_kv_local.squeeze(1),
-                    "dsv4_cp_attention_kv_reduce_scatter_consumer_wait",
-                )
+                if need_indexer_loss_rs_edges:
+                    local_compressed_kv_grad_edge, compressed_kv_rs_state = (
+                        defer_reduce_scatter_wait(
+                            compressed_kv_local.squeeze(1),
+                            "dsv4_cp_attention_kv_reduce_scatter_consumer_wait",
+                        )
+                    )
                 # Queue the attention-KV gather as soon as its local producer
                 # completes. Indexer-K was enqueued first on every CP rank, so
                 # collective ordering remains identical across the group while
@@ -3460,6 +3516,9 @@ class CompressedSparseAttention(MegatronModule):
                             logical_indexer_layout=indexer_layout,
                         )
                     )
+                replay_selection = getattr(self, "replay_compressed_selection", None)
+                if replay_selection is not None:
+                    compressed_topk = replay_selection(compressed_topk)
                 nvtx_range_pop("dsv4_cp_indexer_topk")
 
                 nvtx_range_pop("indexer_total")
@@ -3472,7 +3531,9 @@ class CompressedSparseAttention(MegatronModule):
                     compressed_kv_local.squeeze(1), group=cp_group
                 )
 
-        use_indexer_loss = training_with_grad and compressed_topk is not None
+        use_indexer_loss = (
+            training_with_grad and compressed_topk is not None and indexer_loss_coeff > 0
+        )
         # ``use_indexer_loss`` implies the RS consumer edges above were built,
         # so the fused indexer-loss path always runs with backward overlap.
         overlap_cp_backward = use_indexer_loss and self.use_fused_kernels
@@ -3705,6 +3766,10 @@ class CompressedSparseAttention(MegatronModule):
             self.compress_ratio > 1 and n_compressed_total > 0 and self.indexer is not None
         )
 
+        replay_selection = getattr(self, "replay_compressed_selection", None)
+        replayed_topk = replay_selection() if replay_selection is not None else None
+        if replayed_topk is not None and replayed_topk.shape != (total_q, self.indexer.index_topk):
+            raise ValueError(f"Invalid packed indexer replay shape {replayed_topk.shape}")
         indexer_loss = None
         out_rope = _OutputInverseRope(
             self, x.dtype, rope_seqlen=max_seqlen_kv, packed_seq=True, cu_seqlens_q=cu_seqlens_kv
@@ -3739,6 +3804,7 @@ class CompressedSparseAttention(MegatronModule):
                 max_seqlen_q,
                 max_seqlen_compressed_idx,
                 packed_seq_params,
+                replayed_topk=replayed_topk,
             )
         else:
             # Keep original and compressed rows in separate contiguous regions.
@@ -3749,7 +3815,12 @@ class CompressedSparseAttention(MegatronModule):
             kv_full_thd = (
                 kv_thd if compressed_kv is None else torch.cat((kv_thd, compressed_kv), dim=0)
             )
-            if has_indexer and is_training:
+            if has_indexer and replayed_topk is not None:
+                output = self._attend_selected_thd(
+                    query, kv_full_thd, compressed_base, compressed_rows, total_q,
+                    cu_seqlens_q, cu_seqlens_compressed, replayed_topk, fused_out_rope,
+                )
+            elif has_indexer and is_training:
                 output, indexer_loss = self._forward_fused_indexer_training_thd(
                     query,
                     x,
