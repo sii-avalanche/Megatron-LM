@@ -565,6 +565,10 @@ def finalize_model_grads(
     # if we are using by the number of tokens, then we use that as a divisor. this number
     # will be the total number of non-padded tokens in the global batch.
     if num_tokens is not None:
+        # Upcast to int64 before PP broadcast and DP*CP all-reduce so that
+        # large global batches under high CP (e.g. >16.78M active tokens * CP=128 > 2^31-1)
+        # never overflow signed int32 into a negative integer clamped to 1.
+        num_tokens = num_tokens.to(dtype=torch.int64)
 
         # the number of tokens is only present on the last stage, so broadcast it
         # to the other ranks in the pipeline parallel group.
@@ -578,6 +582,6 @@ def finalize_model_grads(
         # Clamp to avoid div-by-zero without a host-side branch on a device tensor,
         # which would otherwise cause a sync that is illegal during CUDA graph capture.
         safe_num_tokens = torch.clamp(num_tokens, min=1)
-        scaling = 1.0 / safe_num_tokens
+        scaling = (1.0 / safe_num_tokens.to(dtype=torch.float64)).to(dtype=torch.float32)
         for model_chunk in model:
             model_chunk.scale_gradients(scaling)

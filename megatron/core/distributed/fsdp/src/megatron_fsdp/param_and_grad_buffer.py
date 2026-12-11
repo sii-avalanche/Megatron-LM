@@ -1279,6 +1279,7 @@ class DataParallelBuffer:
         self.param_idx = {p: i for i, p in enumerate(self.params)}
         self.cache_param_bucket_views = ddp_config.megatron_fsdp_cache_param_bucket_views
         self._param_bucket_view_cache = {}
+        self._bucket_zeroed = False
 
     def init_data(self, data: torch.Tensor):
         """Allocate a buffer Tensor to persistently store the data for this
@@ -1457,6 +1458,7 @@ class DataParallelBuffer:
         """
         Release the storage of a temporarily-allocated communication bucket.
         """
+        self._bucket_zeroed = False
         self.temporary_bucket_allocator.free(self.bucket_index.bucket_id)
 
     def reset_param_main_grad(self):
@@ -3184,6 +3186,9 @@ class ParamAndGradBuffer:
                             self.mp_policy.grad_comm_dtype if p._gbuf.is_data_distributed else None
                         )
                     )
+                    if p._gbuf.is_data_distributed and not gbuf._bucket_zeroed:
+                        bucket.data.zero_()
+                        gbuf._bucket_zeroed = True
                     # View it as p.shape so you can insert the param.grad into
                     # the bucket seamlessly.
                     return gbuf.get_item_from_bucket(bucket, item_id).view(
@@ -4115,45 +4120,74 @@ class GradReducePipeline:
         reduce_scatter_stream.wait_stream(current_stream)
 
         # DP-Shard Gradient Reduction
+        # 1) PyTorch's ProcessGroupNCCL coalescing manager fuses all collectives in
+        #    `bucket_group` using the first collective's ReduceOp, silently dropping
+        #    `_make_nccl_premul_sum(scaling_factor)` on subsequent FP32 buckets when an
+        #    earlier bucket in the same FSDP unit (e.g. BF16 weights) uses `ReduceOp.SUM`.
+        # 2) All CUDA allocations (`allocate_bucket_storage`) and pre-scaling kernels
+        #    (`grad_data.mul_`) MUST run BEFORE `_coalescing_manager(dp_group)` opens an
+        #    active NCCL group (`ncclGroupStart`..`ncclGroupEnd`), as launching non-NCCL
+        #    CUDA kernels/allocations mid-group corrupts NVLS + `expandable_segments` VMM.
+        allow_coalesced_premul_sum = len(bucket_group) == 1
         dp_group = self.get_fsdp_buffer(bucket_group[0]).data_parallel_group
         with torch.cuda.stream(reduce_scatter_stream):
+            prepared_buckets = []
+            for bucket_id in bucket_group:
+                # Get the DP-Shard gradient buffer associated with this bucket ID.
+                gbuf = self.get_fsdp_buffer(bucket_id)
+
+                # Get the unreduced gradients associated with the gradient buffer.
+                unreduced_grad_bucket = gbuf.fetch_bucket(
+                    dtype=mp_policy.grad_comm_dtype if gbuf.is_data_distributed else None
+                )
+                # NOTE(@cspades): `no_shard` or `optim`
+                # Un-sharded gradient buffers accumulate un-reduced gradients locally
+                # without allocating an un-sharded buffer. For custom communication
+                # data-type(s), an extra un-sharded buffer needs to be allocated!
+                custom_grad_comm_dtype = (
+                    mp_policy.grad_comm_dtype is not None
+                    and unreduced_grad_bucket.data.dtype != mp_policy.grad_comm_dtype
+                )
+                if not gbuf.is_data_distributed and custom_grad_comm_dtype:
+                    # Create a custom communication buffer with gbuf.
+                    # Introduces copy and memory overhead.
+                    unreduced_grad_bucket = gbuf.allocate_bucket_storage(
+                        dtype=mp_policy.grad_comm_dtype,
+                        device=unreduced_grad_bucket.data.device,
+                        init_values=unreduced_grad_bucket.data,
+                    )
+                unreduced_grad = unreduced_grad_bucket.data
+
+                # Pre-scale unsharded bucket gradient and prepare the ReduceOp BEFORE ncclGroupStart.
+                scaling_factor = gbuf.gradient_scaling_factor
+                reduce_op = gradient_reduce_preprocessing(
+                    unreduced_grad,
+                    scaling_factor,
+                    ddp_config,
+                    allow_premul_sum=allow_coalesced_premul_sum,
+                )
+                prepared_buckets.append(
+                    (
+                        bucket_id,
+                        gbuf,
+                        unreduced_grad_bucket,
+                        unreduced_grad,
+                        custom_grad_comm_dtype,
+                        reduce_op,
+                    )
+                )
+
+            # List of gradient accumulation closure tasks: (grad_buffer, reduced_grad)
+            grad_accum_closure = []
             with _coalescing_manager(dp_group):
-                # List of gradient accumulation closure tasks.
-                # (grad_buffer, reduced_grad)
-                grad_accum_closure = []
-                for bucket_id in bucket_group:
-
-                    # Get the DP-Shard gradient buffer associated with this bucket ID.
-                    gbuf = self.get_fsdp_buffer(bucket_id)
-
-                    # Get the unreduced gradients associated with the gradient buffer.
-                    unreduced_grad_bucket = gbuf.fetch_bucket(
-                        dtype=mp_policy.grad_comm_dtype if gbuf.is_data_distributed else None
-                    )
-                    # NOTE(@cspades): `no_shard` or `optim`
-                    # Un-sharded gradient buffers accumulate un-reduced gradients locally
-                    # without allocating an un-sharded buffer. For custom communication
-                    # data-type(s), an extra un-sharded buffer needs to be allocated!
-                    custom_grad_comm_dtype = (
-                        mp_policy.grad_comm_dtype is not None
-                        and unreduced_grad_bucket.data.dtype != mp_policy.grad_comm_dtype
-                    )
-                    if not gbuf.is_data_distributed and custom_grad_comm_dtype:
-                        # Create a custom communication buffer with gbuf.
-                        # Introduces copy and memory overhead.
-                        unreduced_grad_bucket = gbuf.allocate_bucket_storage(
-                            dtype=mp_policy.grad_comm_dtype,
-                            device=unreduced_grad_bucket.data.device,
-                            init_values=unreduced_grad_bucket.data,
-                        )
-                    unreduced_grad = unreduced_grad_bucket.data
-
-                    # Pre-scale unsharded bucket gradient and prepare the ReduceOp.
-                    scaling_factor = gbuf.gradient_scaling_factor
-                    reduce_op = gradient_reduce_preprocessing(
-                        unreduced_grad, scaling_factor, ddp_config
-                    )
-
+                for (
+                    bucket_id,
+                    gbuf,
+                    unreduced_grad_bucket,
+                    unreduced_grad,
+                    custom_grad_comm_dtype,
+                    reduce_op,
+                ) in prepared_buckets:
                     # Reduce-scatter or all-reduce the unsharded gradient.
                     if ddp_config.data_parallel_sharding_strategy == "no_shard":
                         # All-reduce un-sharded gradients from every rank.
@@ -4816,7 +4850,9 @@ class AllGatherPipeline:
 
 
 @torch.no_grad()
-def gradient_reduce_preprocessing(grad_data, scaling_factor, ddp_config):
+def gradient_reduce_preprocessing(
+    grad_data, scaling_factor, ddp_config, allow_premul_sum: bool = True
+):
     """
     Gradient reduce preprocessing for gradient averaging and gradient scaling.
     """
@@ -4830,7 +4866,11 @@ def gradient_reduce_preprocessing(grad_data, scaling_factor, ddp_config):
     elif ddp_config.average_in_collective:
         # Scaling overridden by AVG reduction.
         reduce_op = torch.distributed.ReduceOp.AVG
-    elif ddp_config.gradient_reduce_div_fusion and grad_data.dtype != torch.bfloat16:
+    elif (
+        allow_premul_sum
+        and ddp_config.gradient_reduce_div_fusion
+        and grad_data.dtype != torch.bfloat16
+    ):
         # Fused SUM reduction.
         reduce_op = torch.distributed._make_nccl_premul_sum(scaling_factor)
     else:

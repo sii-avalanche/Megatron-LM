@@ -1740,7 +1740,10 @@ class TransformerConfig(ModelParallelConfig):
         if self.cp_partition_mode == "contiguous" and (
             self.context_parallel_size > 1 or self.dynamic_context_parallel
         ):
-            if self.sequence_packing_scheduler is None:
+            if (
+                self.sequence_packing_scheduler is None
+                and self.experimental_attention_variant != "dsv4_hybrid"
+            ):
                 raise ValueError(
                     "cp_partition_mode='contiguous' with context parallelism requires THD "
                     "inputs from a sequence_packing_scheduler; BSHD inputs are not supported. "
@@ -3135,11 +3138,11 @@ class TransformerConfig(ModelParallelConfig):
         if self.moe_router_enable_expert_bias and self.moe_router_score_function not in (
             "sigmoid",
             "sqrtsoftplus",
+            "softmax",
         ):
             raise ValueError(
-                "Expert bias for aux-loss-free routing only supports 'sigmoid' and 'sqrtsoftplus' "
-                "score functions. Please set --moe-router-score-function to 'sigmoid' or "
-                "'sqrtsoftplus', or unset --moe-router-enable-expert-bias."
+                "Expert bias for aux-loss-free routing only supports 'sigmoid', 'sqrtsoftplus', "
+                "and 'softmax' score functions."
             )
 
         if self.moe_n_hash_layers > 0:
