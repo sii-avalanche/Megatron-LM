@@ -26,7 +26,7 @@ import logging
 import warnings
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -51,6 +51,12 @@ from megatron.core.tensor_parallel.mappings import async_reduce_scatter_along_fi
 from megatron.core.transformer.experimental_attention_variant.dsa_fused_safety import (
     FUSED_INDEXER_MAX_SAFE_ROWS,
     warn_fused_indexer_row_limit_once,
+)
+from megatron.core.transformer.experimental_attention_variant.flash_mla_utils import (
+    get_device_sm,
+    load_flash_mla_sparse_fwd,
+    pad_flash_mla_query_and_sink,
+    unpad_flash_mla_outputs,
 )
 from megatron.core.utils import nvtx_range_pop, nvtx_range_push
 
@@ -751,16 +757,7 @@ def _ensure_flash_mla():
     global _flash_mla_sparse_fwd
     if _flash_mla_sparse_fwd is not None:
         return
-
-    try:
-        from flash_mla import flash_mla_sparse_fwd as _fwd
-    except ImportError as e:
-        raise ImportError(
-            "FlashMLA is required for DSA sparse attention forward. "
-            "Install from https://github.com/deepseek-ai/FlashMLA/tree/nv_dev "
-            "so that `from flash_mla import flash_mla_sparse_fwd` succeeds."
-        ) from e
-    _flash_mla_sparse_fwd = _fwd
+    _flash_mla_sparse_fwd = load_flash_mla_sparse_fwd()
 
 
 @lru_cache(maxsize=1)
@@ -772,7 +769,7 @@ def get_flash_mla_topk_alignment() -> int:
       head64, 128 for head128). DSA uses ``D = 512`` which maps to the
       head64 kernel path → 64.
     """
-    sm = torch.cuda.get_device_capability()
+    sm = get_device_sm()
     if sm[0] >= 10:
         return 64
     return 128
@@ -813,6 +810,7 @@ def _csa_fwd_flash_mla(
 
     kv_3d = kv.unsqueeze(1)  # (total_S_kv, 1, D)  h_kv=1
     indices = topk_idxs.unsqueeze(1)  # (total_S_q, 1, TopK_padded) h_kv=1
+    q, attn_sink, actual_num_heads, padded_num_heads = pad_flash_mla_query_and_sink(q, attn_sink)
 
     with torch.cuda.nvtx.range("flash_mla_sparse_fwd"):
         res = _flash_mla_sparse_fwd(
@@ -830,6 +828,10 @@ def _csa_fwd_flash_mla(
         else:
             out, _max_logits, lse = res
             lse_indexer = None
+
+    out, lse, lse_indexer = unpad_flash_mla_outputs(
+        out, lse, actual_num_heads, padded_num_heads, lse_indexer=lse_indexer
+    )
 
     if indexer_topk > 0:
         # When indexer_topk == total TopK, lse_indexer should equal lse but
@@ -1508,17 +1510,43 @@ class CSASparseAttnFunc(torch.autograd.Function):
         indexer_topk: int,
         kv_reconstruction_parts: Tuple[Tensor, Tensor, Tensor] | None = None,
         out_rope: Optional[OutputRopeParams] = None,
+        q_padding_mask: Optional[Tensor] = None,
     ) -> Tuple[Tensor, Tensor, Optional[Tensor]]:
         """Run FlashMLA sparse-attention forward and save tensors for backward."""
+        topk_idxs_fwd = topk_idxs
+        topk_length_fwd = topk_length
+        if q_padding_mask is not None:
+            if topk_length_fwd is not None:
+                topk_length_fwd = topk_length_fwd.masked_fill(q_padding_mask, 0)
+            else:
+                topk_idxs_fwd = topk_idxs_fwd.masked_fill(q_padding_mask.unsqueeze(-1), -1)
+
         out, lse, lse_indexer = _csa_fwd_flash_mla(
             q,
             kv,
-            topk_idxs,
+            topk_idxs_fwd,
             softmax_scale,
             attn_sink=attn_sink,
-            topk_length=topk_length,
+            topk_length=topk_length_fwd,
             indexer_topk=indexer_topk,
         )
+
+        if q_padding_mask is not None:
+            out = out.masked_fill(q_padding_mask[:, None, None], 0)
+
+        # cuDNN DSA backward requires every slot of ``topk_idxs`` to be a
+        # non-negative address and ``topk_length >= 1`` when ``topk_length`` is
+        # supplied (matching ``FusedCSAIndexerSparseAttnFunc`` / ``FromTopkFunc``).
+        topk_idxs_bwd = topk_idxs_fwd
+        topk_length_bwd = topk_length_fwd
+        bwd_zero_mask = q_padding_mask
+        if topk_length_fwd is not None:
+            topk_idxs_bwd = topk_idxs_fwd.clamp_min(0)
+            zero_len_mask = topk_length_fwd <= 0
+            bwd_zero_mask = (
+                zero_len_mask if q_padding_mask is None else (q_padding_mask | zero_len_mask)
+            )
+            topk_length_bwd = topk_length_fwd.masked_fill(bwd_zero_mask, 1)
 
         # Inverse-RoPE in place before the save, so the saved tensor, the
         # returned tensor and what the downstream projection saves are all one
@@ -1529,12 +1557,13 @@ class CSASparseAttnFunc(torch.autograd.Function):
         ctx.reconstruct_kv_for_backward = kv_reconstruction_parts is not None
         if ctx.reconstruct_kv_for_backward:
             _validate_kv_reconstruction_parts(kv, kv_reconstruction_parts)
-            ctx.save_for_backward(q, *kv_reconstruction_parts, attn_sink, topk_idxs, out, lse)
+            ctx.save_for_backward(q, *kv_reconstruction_parts, attn_sink, topk_idxs_bwd, out, lse)
         else:
-            ctx.save_for_backward(q, kv, attn_sink, topk_idxs, out, lse)
+            ctx.save_for_backward(q, kv, attn_sink, topk_idxs_bwd, out, lse)
         ctx.softmax_scale = softmax_scale
-        ctx.topk_length = topk_length
+        ctx.topk_length = topk_length_bwd
         ctx.out_rope = out_rope
+        ctx.bwd_zero_mask = bwd_zero_mask
         return out, lse, lse_indexer
 
     @staticmethod
@@ -1550,6 +1579,10 @@ class CSASparseAttnFunc(torch.autograd.Function):
         else:
             q, kv, attn_sink, topk_idxs, out, lse = ctx.saved_tensors
 
+        if ctx.bwd_zero_mask is not None:
+            dO = dO.masked_fill(ctx.bwd_zero_mask[:, None, None], 0)
+            lse = lse.masked_fill(ctx.bwd_zero_mask[:, None], 0)
+
         out, dO = _undo_output_rope_for_backward(ctx.out_rope, out, dO)
 
         result = _DSA.sparse_attention_backward_wrapper(
@@ -1564,7 +1597,9 @@ class CSASparseAttnFunc(torch.autograd.Function):
             topk_length=ctx.topk_length,
         )
         dq, dkv, d_sink = result["dq"], result["dkv"], result["d_sink"]
-        return dq, dkv, d_sink, None, None, None, None, None, None
+        if ctx.bwd_zero_mask is not None:
+            dq = dq.masked_fill(ctx.bwd_zero_mask[:, None, None], 0)
+        return dq, dkv, d_sink, None, None, None, None, None, None, None
 
 
 def csa_sparse_attn(
@@ -1578,6 +1613,7 @@ def csa_sparse_attn(
     is_thd: bool = False,
     kv_reconstruction_parts: Tuple[Tensor, Tensor, Tensor] | None = None,
     out_rope: Optional[OutputRopeParams] = None,
+    q_padding_mask: Optional[Tensor] = None,
 ) -> Tensor:
     """Sparse attention (Path A / Path C step 2).
 
@@ -1654,6 +1690,7 @@ def csa_sparse_attn(
         indexer_topk,
         kv_reconstruction_parts,
         out_rope,
+        q_padding_mask,
     )  # (rows, np, d_v)
 
     # Layout-specific output reshape: collapse (np, d_v) → (np * d_v),
@@ -1719,6 +1756,94 @@ def _stable_topk_indices(scores: Tensor, seq_lens: Tensor, topk_k: int) -> Tenso
 # compatibility warning; see cp_utils.compute_cp_indexer_topk.
 
 
+# Cap per-chunk dense score elements (~1.06 GiB fp32, << 2^31 signed int32 limit).
+_MAX_INDEXER_CHUNK_SCORE_ELEMS = 285_212_672
+
+
+def _compute_thd_indexer_chunk_rows(total_q_rows: int, sk: int) -> int:
+    """Compute safe query-row chunk size for dense THD indexer scoring + top-k.
+
+    Bounds both the transient FP32 score buffer (``_MAX_INDEXER_CHUNK_SCORE_ELEMS``)
+    and the verified cuDNN fused indexer row ceiling (``FUSED_INDEXER_MAX_SAFE_ROWS``).
+    """
+    raw_chunk = max(1, _MAX_INDEXER_CHUNK_SCORE_ELEMS // max(1, sk))
+    chunk_rows = (raw_chunk // 128) * 128 if raw_chunk >= 128 else raw_chunk
+    return min(total_q_rows, chunk_rows, FUSED_INDEXER_MAX_SAFE_ROWS)
+
+
+def _run_chunked_thd_indexer_topk(
+    q: Tensor,
+    k: Tensor,
+    w: Tensor,
+    topk: int,
+    ratio: int,
+    cu_seqlens_q: Tensor,
+    cu_seqlens_kv: Tensor,
+    max_seqlen_q: int,
+    max_seqlen_kv: int,
+    q_causal_offsets: Optional[Tensor] = None,
+    deterministic: bool = False,
+) -> Tuple[Tensor, Tensor, None, None]:
+    """Row-chunked THD dense indexer scoring + top-k (SM90 / above-safe-row fallback)."""
+    _ensure_dsa_namespace()
+    total_q_rows = int(q.shape[0])
+    sk = int(max_seqlen_kv)
+    device = q.device
+    chunk_rows = _compute_thd_indexer_chunk_rows(total_q_rows, sk)
+    k_3d = k.unsqueeze(1)
+    topk_k = min(topk, sk)
+    out_topk_indices = torch.empty((total_q_rows, topk), dtype=torch.int32, device=device)
+    out_topk_length = torch.empty((total_q_rows,), dtype=torch.int32, device=device)
+    orig_q_starts = cu_seqlens_q[:-1]
+    for q_start in range(0, total_q_rows, chunk_rows):
+        q_end = min(q_start + chunk_rows, total_q_rows)
+        sub_rows = q_end - q_start
+        q_sub = q[q_start:q_end]
+        w_sub = w[q_start:q_end]
+        sub_cu_q = (
+            (cu_seqlens_q.clamp(min=q_start, max=q_end) - q_start)
+            .to(torch.int32)
+            .contiguous()
+        )
+        sub_q_lens = sub_cu_q[1:] - sub_cu_q[:-1]
+        shift_q = (orig_q_starts.clamp(min=q_start, max=q_end) - orig_q_starts).to(torch.int32)
+        if q_causal_offsets is not None:
+            sub_offsets = (
+                torch.where(sub_q_lens > 0, q_causal_offsets + shift_q, 0)
+                .to(torch.int32)
+                .contiguous()
+            )
+        else:
+            sub_offsets = torch.where(sub_q_lens > 0, shift_q, 0).to(torch.int32).contiguous()
+        scores_sub = _DSA.indexer_forward_wrapper(
+            q_sub,
+            k_3d,
+            w_sub,
+            ratio=ratio,
+            cu_seqlens_q=sub_cu_q,
+            cu_seqlens_k=cu_seqlens_kv,
+            max_seqlen_q=min(int(max_seqlen_q), sub_rows),
+            max_seqlen_k=sk,
+            q_causal_offsets=sub_offsets,
+        )["scores"].contiguous()
+        seq_lens_sub = thd_indexer_kernels.build_seq_lens(
+            sub_cu_q, cu_seqlens_kv, sub_rows, ratio, sub_offsets
+        )
+        if deterministic:
+            cand_sub = _stable_topk_indices(scores_sub, seq_lens_sub, topk_k)
+        else:
+            cand_sub = _DSA.indexer_top_k_wrapper(
+                scores_sub, seq_lens_sub, top_k=topk_k, next_n=1, return_val=False
+            )["indices"]
+        san_idx_sub, san_len_sub = thd_indexer_kernels.sanitize_topk(
+            cand_sub, scores_sub, seq_lens_sub, output_width=topk
+        )
+        out_topk_indices[q_start:q_end].copy_(san_idx_sub)
+        out_topk_length[q_start:q_end].copy_(san_len_sub)
+        del scores_sub, seq_lens_sub, cand_sub, san_idx_sub, san_len_sub
+    return out_topk_indices, out_topk_length, None, None
+
+
 def _indexer_topk_core(
     q: Tensor,
     k: Tensor,
@@ -1736,6 +1861,7 @@ def _indexer_topk_core(
     compact_workspace: BSHDCompactIndexerWorkspace | THDCompactIndexerWorkspace | None = None,
     precision: str = "bf16",
     deterministic: bool = False,
+    need_scores: bool = True,
 ) -> Tuple[Tensor, Tensor, Optional[Tensor], Optional[Tensor]]:
     """Layout-agnostic core for :func:`indexer_topk`.
 
@@ -2006,6 +2132,34 @@ def _indexer_topk_core(
         return (topk_indices.view(b, sq, topk), topk_length.view(b, sq), None, compact_softmax)
 
     if is_thd:
+        total_q_rows = int(q.shape[0])
+        sk = int(max_seqlen_kv)
+        # On Hopper (SM90) where compact Top-K is unavailable, dense fp32 scoring
+        # materializes (total_q_rows, max_seqlen_kv). When caller does not need
+        # dense scores, row-chunk Q whenever total_q_rows exceeds the verified
+        # cuDNN 32,768-row ceiling or total_q_rows * sk exceeds ~1 GiB fp32.
+        if (
+            not need_scores
+            and total_q_rows > 1
+            and (
+                total_q_rows > FUSED_INDEXER_MAX_SAFE_ROWS
+                or total_q_rows * sk > _MAX_INDEXER_CHUNK_SCORE_ELEMS
+            )
+        ):
+            return _run_chunked_thd_indexer_topk(
+                q=q,
+                k=k,
+                w=w,
+                topk=topk,
+                ratio=ratio,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_kv=cu_seqlens_kv,
+                max_seqlen_q=int(max_seqlen_q),
+                max_seqlen_kv=sk,
+                q_causal_offsets=q_causal_offsets,
+                deterministic=deterministic,
+            )
+
         # Kernel wants k as 3-D ``(total_k, h_kv, idx_hd)``.
         forward_kwargs = dict(
             cu_seqlens_q=cu_seqlens_q,
@@ -2015,7 +2169,6 @@ def _indexer_topk_core(
         )
         if q_causal_offsets is not None:
             forward_kwargs["q_causal_offsets"] = q_causal_offsets
-        total_q_rows = int(q.shape[0])
         if total_q_rows > FUSED_INDEXER_MAX_SAFE_ROWS:
             # Warn only after validation and backend resolution, immediately before
             # an affected fused invocation. Invalid/no-op calls must not consume the
@@ -2026,7 +2179,6 @@ def _indexer_topk_core(
         ]  # (total_q, max_seqlen_kv) fp32, -inf on masked positions
         # Defensive contiguify (wrapper may return a stride-padded slice).
         scores_flat = scores.contiguous()
-        sk = int(max_seqlen_kv)
         total_q = q.shape[0]
 
         seq_lens = thd_indexer_kernels.build_seq_lens(
@@ -2185,6 +2337,7 @@ def indexer_topk(
         compact_workspace=compact_workspace,
         precision=precision,
         deterministic=deterministic,
+        need_scores=False,
     )
     if return_softmax:
         return topk_indices, topk_length, compact_softmax
@@ -2579,6 +2732,7 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
         thd_window_size: int | None = None,
         thd_compressed_is_sequence_major: bool = False,
         out_rope: Optional[OutputRopeParams] = None,  # inverse-RoPE fused onto the output
+        topk_override_fn: Optional[Callable[[Tensor], Tuple[Tensor, bool]]] = None,
     ) -> Tuple[Tensor, Tensor]:
         """Fused forward: indexer scoring, sparse attention, KL loss, and indexer backward."""
         _ensure_dsa_namespace()
@@ -2655,7 +2809,31 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
             compact_workspace=compact_workspace,
             precision=indexer_precision,
             deterministic=deterministic,
+            need_scores=loss_coeff > 0 and sparse_loss,
         )
+        if topk_override_fn is not None:
+            topk_indices_cmp, was_replaced = topk_override_fn(topk_indices_cmp)
+            if was_replaced:
+                compact_predict = None
+                if loss_coeff > 0 and sparse_loss and indexer_scores is None:
+                    k_unsqueeze_dim = 1 if is_thd else 2
+                    dense_indexer_kwargs = {}
+                    if is_thd:
+                        dense_indexer_kwargs = dict(
+                            cu_seqlens_q=cu_seqlens_q,
+                            cu_seqlens_kv=cu_seqlens_compressed_idx,
+                            max_seqlen_q=int(max_seqlen_q),
+                            max_seqlen_kv=int(max_seqlen_compressed_idx),
+                        )
+                    indexer_scores, _ = _compute_dense_indexer_score(
+                        q_indexer_flat,
+                        k_indexer_flat.unsqueeze(k_unsqueeze_dim),
+                        w_indexer,
+                        qhead_per_kv_head=idx_nh,
+                        indexer_softmax_scale=indexer_softmax_scale,
+                        ratio=ratio,
+                        **dense_indexer_kwargs,
+                    )
 
         # ---- 3. Combine indices (indexer first, then window) + globalize. ----
         indexer_physical_idxs = None
@@ -3157,7 +3335,8 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
         #   max_seqlen_q, max_seqlen_compressed_idx,
         #   compressed_kv, cu_seqlens_q_unpadded, compact_workspace,
         #   indexer_precision, deterministic,
-        #   thd_window_size, thd_compressed_is_sequence_major, out_rope
+        #   thd_window_size, thd_compressed_is_sequence_major, out_rope,
+        #   topk_override_fn
         return (
             grad_query,
             grad_kv_full,
@@ -3166,28 +3345,7 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
             grad_q_indexer,
             grad_k_indexer,
             grad_weights,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            *([None] * 23),
         )
 
 
@@ -3269,7 +3427,12 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
         bwd_loss_coeff = loss_coeff * total_q / loss_divisor
         unit_grad_loss = torch.ones((), device=query.device, dtype=torch.float32)
 
-        if sparse_loss:
+        if loss_coeff <= 0:
+            indexer_loss = torch.zeros((), device=query.device, dtype=torch.float32)
+            saved_grad_q_indexer = torch.zeros_like(q_indexer)
+            saved_grad_k_indexer = torch.zeros_like(k_indexer)
+            saved_grad_weights = torch.zeros_like(weights)
+        elif sparse_loss:
             indexer_topk_idxs_for_loss = indexer_topk_idxs
             if q_padding_mask is not None:
                 indexer_topk_idxs_for_loss = indexer_topk_idxs.masked_fill(
@@ -3416,10 +3579,6 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
             if q_padding_mask is not None:
                 saved_grad_q_indexer[q_padding_mask] = 0
                 saved_grad_weights[q_padding_mask] = 0
-        else:
-            saved_grad_q_indexer = torch.zeros_like(q_indexer)
-            saved_grad_k_indexer = torch.zeros_like(k_indexer)
-            saved_grad_weights = torch.zeros_like(weights)
 
         if cp_group is not None:
             if local_k_indexer is None or local_compressed_kv is None:
@@ -3675,6 +3834,7 @@ def fused_csa_indexer_sparse_attn(
     thd_window_size: int | None = None,
     thd_compressed_is_sequence_major: bool = False,
     out_rope: Optional[OutputRopeParams] = None,
+    topk_override_fn: Optional[Callable[[Tensor], Tuple[Tensor, bool]]] = None,
 ) -> Tuple[Tensor, Tensor]:
     """Path B (training): fused indexer (+KL loss) + sparse attention.
 
@@ -3821,6 +3981,7 @@ def fused_csa_indexer_sparse_attn(
         thd_window_size,
         thd_compressed_is_sequence_major,
         out_rope,
+        topk_override_fn,
     )
 
 

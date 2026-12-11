@@ -76,12 +76,12 @@ if _TRITON_AVAILABLE:
         BLOCK_TOPK: tl.constexpr,
     ):
         """Validate one row of top-k ids and reduce its valid length."""
-        row = tl.program_id(0)
-        cols = tl.arange(0, BLOCK_TOPK)
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.arange(0, BLOCK_TOPK).to(tl.int64)
         output_mask = cols < OUTPUT_WIDTH
         candidate_mask = cols < CANDIDATE_WIDTH
         candidates = tl.load(
-            candidate_indices + row * stride_candidate_row + cols * stride_candidate_col,
+            candidate_indices + row * tl.cast(stride_candidate_row, tl.int64) + cols * stride_candidate_col,
             mask=candidate_mask,
             other=-1,
         )
@@ -89,16 +89,16 @@ if _TRITON_AVAILABLE:
         index_valid = (
             candidate_mask & (candidates >= 0) & (candidates < seq_len) & (candidates < SCORE_WIDTH)
         )
-        safe_candidates = tl.where(index_valid, candidates, 0)
+        safe_candidates = tl.where(index_valid, candidates, 0).to(tl.int64)
         selected_scores = tl.load(
-            scores + row * stride_scores_row + safe_candidates * stride_scores_col,
+            scores + row * tl.cast(stride_scores_row, tl.int64) + safe_candidates * stride_scores_col,
             mask=index_valid,
             other=-float("inf"),
         ).to(tl.float32)
         score_valid = (selected_scores > -float("inf")) & (selected_scores < float("inf"))
         valid = index_valid & score_valid
         tl.store(
-            sanitized_indices + row * stride_sanitized_row + cols * stride_sanitized_col,
+            sanitized_indices + row * tl.cast(stride_sanitized_row, tl.int64) + cols * stride_sanitized_col,
             tl.where(valid, candidates, -1),
             mask=output_mask,
         )
