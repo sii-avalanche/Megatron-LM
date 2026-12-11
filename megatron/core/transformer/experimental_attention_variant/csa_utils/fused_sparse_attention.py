@@ -50,6 +50,7 @@ from megatron.core.quantization.indexer_quantization import (
 from megatron.core.tensor_parallel.mappings import async_reduce_scatter_along_first_dim
 from megatron.core.transformer.experimental_attention_variant.dsa_fused_safety import (
     FUSED_INDEXER_MAX_SAFE_ROWS,
+    load_flash_mla_sparse_fwd,
     warn_fused_indexer_row_limit_once,
 )
 from megatron.core.utils import nvtx_range_pop, nvtx_range_push
@@ -751,50 +752,7 @@ def _ensure_flash_mla():
     global _flash_mla_sparse_fwd
     if _flash_mla_sparse_fwd is not None:
         return
-
-    try:
-        from flash_mla import flash_mla_sparse_fwd as _fwd
-    except ImportError as e:
-        raise ImportError(
-            "FlashMLA is required for DSA sparse attention forward. "
-            "Install from https://github.com/deepseek-ai/FlashMLA/tree/nv_dev "
-            "so that `from flash_mla import flash_mla_sparse_fwd` succeeds."
-        ) from e
-
-    import inspect
-
-    _sig_params = inspect.signature(_fwd).parameters
-    if "use_legacy" in _sig_params and "indexer_topk" not in _sig_params:
-
-        def _adapted_flash_mla_sparse_fwd(
-            q: Tensor,
-            kv: Tensor,
-            indices: Tensor,
-            softmax_scale: float,
-            d_v: int = 512,
-            attn_sink: Optional[Tensor] = None,
-            topk_length: Optional[Tensor] = None,
-            indexer_topk: int = 0,
-        ):
-            if indexer_topk > 0:
-                raise NotImplementedError(
-                    "Installed sgl-flash-mla flash_mla_sparse_fwd does not support indexer_topk > 0"
-                )
-            use_legacy = q.is_cuda and torch.cuda.get_device_capability(q.device)[0] < 10
-            return _fwd(
-                q,
-                kv,
-                indices,
-                softmax_scale,
-                d_v=d_v,
-                attn_sink=attn_sink,
-                topk_length=topk_length,
-                use_legacy=use_legacy,
-            )
-
-        _flash_mla_sparse_fwd = _adapted_flash_mla_sparse_fwd
-    else:
-        _flash_mla_sparse_fwd = _fwd
+    _flash_mla_sparse_fwd = load_flash_mla_sparse_fwd()
 
 
 @lru_cache(maxsize=1)

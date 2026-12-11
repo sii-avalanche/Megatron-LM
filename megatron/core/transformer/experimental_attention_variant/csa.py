@@ -3,7 +3,7 @@
 import copy
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Optional, Tuple, Union
+from typing import Callable, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -1999,6 +1999,12 @@ class CompressedSparseAttention(MegatronModule):
                 "compress-ratio-4 CSA layer; the selected module spec provides none."
             )
 
+        # Optional hook ``(natural_topk: Optional[Tensor]) -> Optional[Tensor]``
+        # allowing RL trainers to replay rollout-captured compressed selections.
+        self.replay_compressed_selection: Optional[
+            Callable[[Optional[torch.Tensor]], Optional[torch.Tensor]]
+        ] = None
+
         # Compact CUDA graphs reference caller-owned THD offsets and MXFP8
         # buffers by address. Retain every warmed-up static geometry for the
         # lifetime of this module so later graph captures cannot invalidate an
@@ -3164,9 +3170,9 @@ class CompressedSparseAttention(MegatronModule):
             need_indexer_loss_rs_edges = (
                 training_with_grad and indexer_loss_coeff > 0 and self.use_fused_kernels
             )
-            replay_selection = getattr(self, "replay_compressed_selection", None)
+            replay_selection = self.replay_compressed_selection
             replayed_cp_topk = (
-                replay_selection()
+                replay_selection(None)
                 if (indexer is not None and indexer_loss_coeff <= 0 and replay_selection is not None)
                 else None
             )
@@ -3516,9 +3522,8 @@ class CompressedSparseAttention(MegatronModule):
                             logical_indexer_layout=indexer_layout,
                         )
                     )
-                replay_selection = getattr(self, "replay_compressed_selection", None)
-                if replay_selection is not None:
-                    compressed_topk = replay_selection(compressed_topk)
+                if self.replay_compressed_selection is not None:
+                    compressed_topk = self.replay_compressed_selection(compressed_topk)
                 nvtx_range_pop("dsv4_cp_indexer_topk")
 
                 nvtx_range_pop("indexer_total")
@@ -3766,8 +3771,8 @@ class CompressedSparseAttention(MegatronModule):
             self.compress_ratio > 1 and n_compressed_total > 0 and self.indexer is not None
         )
 
-        replay_selection = getattr(self, "replay_compressed_selection", None)
-        replayed_topk = replay_selection() if replay_selection is not None else None
+        replay_selection = self.replay_compressed_selection
+        replayed_topk = replay_selection(None) if replay_selection is not None else None
         if replayed_topk is not None and replayed_topk.shape != (total_q, self.indexer.index_topk):
             raise ValueError(f"Invalid packed indexer replay shape {replayed_topk.shape}")
         indexer_loss = None
