@@ -19,8 +19,15 @@ from megatron.core.transformer.experimental_attention_variant import (
 )
 from megatron.core.transformer.experimental_attention_variant.dsa_fused_safety import (
     FUSED_INDEXER_MAX_SAFE_ROWS,
-    load_flash_mla_sparse_fwd,
     warn_fused_indexer_row_limit_once,
+)
+from megatron.core.transformer.experimental_attention_variant.flash_mla_utils import (
+    flash_mla_head_padding,
+    get_device_sm,
+    get_flash_mla_head_padding,
+    load_flash_mla_sparse_fwd,
+    pad_flash_mla_query_and_sink,
+    unpad_flash_mla_outputs,
 )
 from megatron.core.transformer.experimental_attention_variant.dsa_topk import (
     select_dsa_topk,
@@ -349,15 +356,14 @@ def _ensure_flash_mla() -> None:
     _flash_mla_sparse_fwd = load_flash_mla_sparse_fwd()
 
 
-@functools.lru_cache(maxsize=None)
 def _device_sm(device_index: int) -> Tuple[int, int]:
     """Memoized ``(major, minor)`` SM capability of a CUDA device (static for a device)."""
-    return torch.cuda.get_device_capability(device_index)
+    return get_device_sm(device_index)
 
 
 def _current_sm() -> Tuple[int, int]:
     """Return the current CUDA device's SM capability, memoized per device index."""
-    return _device_sm(torch.cuda.current_device())
+    return get_device_sm()
 
 
 def _get_topk_alignment() -> int:
@@ -369,46 +375,13 @@ def _get_topk_alignment() -> int:
 
 
 def _flash_mla_head_padding(num_heads: int) -> Optional[int]:
-    """Padded query-head count FlashMLA supports for ``num_heads``, or None if unsupported.
-
-    Returns None when the device is pre-SM90 or the head count cannot be aligned, so callers
-    can decline (return None) and fall back to the unfused path instead of raising.
-    """
-    sm = _current_sm()
-    if sm[0] >= 10:
-        for padded_heads in (64, 128):
-            if num_heads == padded_heads:
-                return num_heads
-            if num_heads < padded_heads and padded_heads % num_heads == 0:
-                return padded_heads
-        head_align = 128
-    elif sm[0] >= 9:
-        head_align = 64
-    else:
-        return None
-
-    if num_heads % head_align == 0:
-        return num_heads
-    if num_heads < head_align and head_align % num_heads == 0:
-        return head_align
-    return None
+    """Padded query-head count FlashMLA supports for ``num_heads``, or None if unsupported."""
+    return flash_mla_head_padding(num_heads)
 
 
 def _get_head_padding(num_heads: int) -> int:
     """Return the query-head count supported by the FlashMLA sparse prefill kernel."""
-    sm = _current_sm()
-    if sm[0] < 9:
-        raise RuntimeError(
-            f"cudnn fused DSA requires SM90+ (Hopper or later), got SM{sm[0]}{sm[1]}."
-        )
-    padded = _flash_mla_head_padding(num_heads)
-    if padded is None:
-        head_align = 128 if sm[0] >= 10 else 64
-        raise RuntimeError(
-            "FlashMLA sparse prefill requires the local query-head count to divide "
-            f"{head_align}, got h_q={num_heads}."
-        )
-    return padded
+    return get_flash_mla_head_padding(num_heads)
 
 
 def _flash_mla_supports_head_count(query: Tensor) -> bool:
@@ -1003,16 +976,9 @@ def _dsa_fwd_flash_mla(
     kv_3d = kv.unsqueeze(1)  # (total_S_kv, 1, D)  h_kv=1
     indices = topk_idxs.unsqueeze(1)  # (total_S_q, 1, topk_padded) h_kv=1
 
-    actual_num_heads = q.size(1)
-    padded_num_heads = _get_head_padding(actual_num_heads)
-    if padded_num_heads != actual_num_heads:
-        q_padded = q.new_zeros((q.size(0), padded_num_heads, q.size(2)))
-        q_padded[:, :actual_num_heads, :] = q
-        q = q_padded
-
-        attn_sink_padded = attn_sink.new_full((padded_num_heads,), float("-inf"))
-        attn_sink_padded[:actual_num_heads] = attn_sink
-        attn_sink = attn_sink_padded
+    q, attn_sink, actual_num_heads, padded_num_heads = pad_flash_mla_query_and_sink(
+        q, attn_sink, force_check=True
+    )
 
     with torch.cuda.nvtx.range("flash_mla_sparse_fwd"):
         out, _max_logits, lse = _flash_mla_sparse_fwd(
@@ -1026,9 +992,7 @@ def _dsa_fwd_flash_mla(
             indexer_topk=0,
         )
 
-    if padded_num_heads != actual_num_heads:
-        out = out[:, :actual_num_heads, :]
-        lse = lse[:, :actual_num_heads]
+    out, lse, _ = unpad_flash_mla_outputs(out, lse, actual_num_heads, padded_num_heads)
 
     return out, lse
 

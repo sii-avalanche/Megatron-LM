@@ -1436,6 +1436,54 @@ class Compressor(MegatronModule):
             compressed_thd = rotate_activation(compressed_thd)
         return compressed_thd, cu_seqlens_compressed
 
+    @staticmethod
+    def _extract_unpadded_cu_seqlens_q(
+        packed_seq_params: Optional[PackedSeqParams],
+    ) -> Optional[torch.Tensor]:
+        """Return ``cu_seqlens_q`` when ``packed_seq_params`` carries distinct padded lengths."""
+        if (
+            packed_seq_params is not None
+            and packed_seq_params.cu_seqlens_q is not None
+            and packed_seq_params.cu_seqlens_q_padded is not None
+            and packed_seq_params.cu_seqlens_q.data_ptr()
+            != packed_seq_params.cu_seqlens_q_padded.data_ptr()
+        ):
+            return packed_seq_params.cu_seqlens_q
+        return None
+
+    def _resolve_replayed_topk(
+        self,
+        *,
+        num_rows: int,
+        device: torch.device,
+        natural_topk: Optional[torch.Tensor] = None,
+        allow_skip_indexer: bool = True,
+    ) -> Tuple[Optional[torch.Tensor], bool]:
+        """Resolve rollout-replayed compressed top-k indices via ``replay_compressed_selection``.
+
+        Supports both Stage-1 skip-indexer replay (``natural_topk=None`` when
+        ``allow_skip_indexer=True``) and Stage-2 post-indexer replay/verification
+        (``natural_topk`` supplied), validating shape and casting to ``int32`` on ``device``.
+        """
+        replay_selection = self.replay_compressed_selection
+        if self.indexer is None or replay_selection is None:
+            return natural_topk, False
+        if natural_topk is None and not allow_skip_indexer:
+            return None, False
+
+        selected = replay_selection(natural_topk)
+        if selected is None:
+            return natural_topk, False
+
+        expected_shape = (int(num_rows), int(self.indexer.index_topk))
+        if tuple(selected.shape) != expected_shape:
+            raise ValueError(
+                f"Invalid indexer replay shape {tuple(selected.shape)}, expected {expected_shape}"
+            )
+        was_replaced = selected is not natural_topk
+        selected = selected.to(device=device, dtype=torch.int32)
+        return selected, was_replaced
+
     def forward(
         self, x: torch.Tensor, packed_seq_params: Optional[PackedSeqParams] = None
     ) -> Union[Optional[torch.Tensor], Tuple[Optional[torch.Tensor], torch.Tensor]]:
@@ -1665,6 +1713,54 @@ class CSAIndexer(MegatronModule):
             k, cu_seqlens_compressed = compressor_out
             return q, k, weights, cu_seqlens_compressed
         return q, compressor_out, weights
+
+    @staticmethod
+    def _extract_unpadded_cu_seqlens_q(
+        packed_seq_params: Optional[PackedSeqParams],
+    ) -> Optional[torch.Tensor]:
+        """Return ``cu_seqlens_q`` when ``packed_seq_params`` carries distinct padded lengths."""
+        if (
+            packed_seq_params is not None
+            and packed_seq_params.cu_seqlens_q is not None
+            and packed_seq_params.cu_seqlens_q_padded is not None
+            and packed_seq_params.cu_seqlens_q.data_ptr()
+            != packed_seq_params.cu_seqlens_q_padded.data_ptr()
+        ):
+            return packed_seq_params.cu_seqlens_q
+        return None
+
+    def _resolve_replayed_topk(
+        self,
+        *,
+        num_rows: int,
+        device: torch.device,
+        natural_topk: Optional[torch.Tensor] = None,
+        allow_skip_indexer: bool = True,
+    ) -> Tuple[Optional[torch.Tensor], bool]:
+        """Resolve rollout-replayed compressed top-k indices via ``replay_compressed_selection``.
+
+        Supports both Stage-1 skip-indexer replay (``natural_topk=None`` when
+        ``allow_skip_indexer=True``) and Stage-2 post-indexer replay/verification
+        (``natural_topk`` supplied), validating shape and casting to ``int32`` on ``device``.
+        """
+        replay_selection = self.replay_compressed_selection
+        if self.indexer is None or replay_selection is None:
+            return natural_topk, False
+        if natural_topk is None and not allow_skip_indexer:
+            return None, False
+
+        selected = replay_selection(natural_topk)
+        if selected is None:
+            return natural_topk, False
+
+        expected_shape = (int(num_rows), int(self.indexer.index_topk))
+        if tuple(selected.shape) != expected_shape:
+            raise ValueError(
+                f"Invalid indexer replay shape {tuple(selected.shape)}, expected {expected_shape}"
+            )
+        was_replaced = selected is not natural_topk
+        selected = selected.to(device=device, dtype=torch.int32)
+        return selected, was_replaced
 
     def forward(
         self,
@@ -2496,6 +2592,54 @@ class CompressedSparseAttention(MegatronModule):
     # Public entry point
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _extract_unpadded_cu_seqlens_q(
+        packed_seq_params: Optional[PackedSeqParams],
+    ) -> Optional[torch.Tensor]:
+        """Return ``cu_seqlens_q`` when ``packed_seq_params`` carries distinct padded lengths."""
+        if (
+            packed_seq_params is not None
+            and packed_seq_params.cu_seqlens_q is not None
+            and packed_seq_params.cu_seqlens_q_padded is not None
+            and packed_seq_params.cu_seqlens_q.data_ptr()
+            != packed_seq_params.cu_seqlens_q_padded.data_ptr()
+        ):
+            return packed_seq_params.cu_seqlens_q
+        return None
+
+    def _resolve_replayed_topk(
+        self,
+        *,
+        num_rows: int,
+        device: torch.device,
+        natural_topk: Optional[torch.Tensor] = None,
+        allow_skip_indexer: bool = True,
+    ) -> Tuple[Optional[torch.Tensor], bool]:
+        """Resolve rollout-replayed compressed top-k indices via ``replay_compressed_selection``.
+
+        Supports both Stage-1 skip-indexer replay (``natural_topk=None`` when
+        ``allow_skip_indexer=True``) and Stage-2 post-indexer replay/verification
+        (``natural_topk`` supplied), validating shape and casting to ``int32`` on ``device``.
+        """
+        replay_selection = self.replay_compressed_selection
+        if self.indexer is None or replay_selection is None:
+            return natural_topk, False
+        if natural_topk is None and not allow_skip_indexer:
+            return None, False
+
+        selected = replay_selection(natural_topk)
+        if selected is None:
+            return natural_topk, False
+
+        expected_shape = (int(num_rows), int(self.indexer.index_topk))
+        if tuple(selected.shape) != expected_shape:
+            raise ValueError(
+                f"Invalid indexer replay shape {tuple(selected.shape)}, expected {expected_shape}"
+            )
+        was_replaced = selected is not natural_topk
+        selected = selected.to(device=device, dtype=torch.int32)
+        return selected, was_replaced
+
     def forward(
         self,
         query: torch.Tensor,
@@ -2562,6 +2706,12 @@ class CompressedSparseAttention(MegatronModule):
         has_indexer_compressed = (
             self.compress_ratio > 1 and n_compressed > 0 and self.indexer is not None
         )
+        if self.indexer is not None and self.replay_compressed_selection is not None:
+            if self.replay_compressed_selection(None) is not None:
+                raise NotImplementedError(
+                    "CompressedSparseAttention replay_compressed_selection requires packed THD "
+                    "inputs (qkv_format='thd')."
+                )
 
         indexer_loss = None
         out_rope = _OutputInverseRope(
@@ -2736,9 +2886,19 @@ class CompressedSparseAttention(MegatronModule):
                             layer_number=self.layer_number,
                             num_layers=self.config.num_layers + (self.config.mtp_num_layers or 0),
                         )
+                    topk_indices_cmp, _ = self._resolve_replayed_topk(
+                        num_rows=total_q,
+                        device=device,
+                        natural_topk=topk_indices_cmp.to(dtype=torch.int32),
+                    )
                 else:
                     _, topk_indices_cmp = self.indexer(
                         x_det, qr_det, mask=None, packed_seq_params=packed_seq_params
+                    )
+                    topk_indices_cmp, _ = self._resolve_replayed_topk(
+                        num_rows=total_q,
+                        device=device,
+                        natural_topk=topk_indices_cmp.to(dtype=torch.int32),
                     )
 
                 # Shift into per-segment full-KV index space.
@@ -2903,15 +3063,37 @@ class CompressedSparseAttention(MegatronModule):
                 precision=self.config.dsa_indexer_precision,
                 deterministic=self.config.deterministic_mode,
             )
+            topk_indices_cmp, _ = self._resolve_replayed_topk(
+                num_rows=total_q,
+                device=query.device,
+                natural_topk=topk_indices_cmp,
+            )
 
         return self._attend_selected_thd(
-            query, kv_full_thd, compressed_base, compressed_rows, total_q,
-            cu_seqlens_q, cu_seqlens_compressed, topk_indices_cmp, out_rope,
+            query,
+            kv_full_thd,
+            compressed_base,
+            compressed_rows,
+            total_q,
+            cu_seqlens_q,
+            cu_seqlens_compressed,
+            topk_indices_cmp,
+            out_rope,
+            packed_seq_params=packed_seq_params,
         )
 
     def _attend_selected_thd(
-        self, query, kv_full_thd, compressed_base, compressed_rows, total_q,
-        cu_seqlens_q, cu_seqlens_compressed, topk_indices_cmp, out_rope,
+        self,
+        query,
+        kv_full_thd,
+        compressed_base,
+        compressed_rows,
+        total_q,
+        cu_seqlens_q,
+        cu_seqlens_compressed,
+        topk_indices_cmp,
+        out_rope,
+        packed_seq_params: Optional[PackedSeqParams] = None,
     ):
         # ``build_attention_indices`` has two output layouts. Its default puts
         # window ids first and returns the list already compacted with a
@@ -2923,8 +3105,14 @@ class CompressedSparseAttention(MegatronModule):
         # same layout here and compact it ourselves so both forwards hand
         # FlashMLA an identical id sequence. With no compressed ids the two
         # layouts coincide, so keep the default and its precomputed length.
+        topk_indices_cmp = topk_indices_cmp.to(device=query.device, dtype=torch.int32)
         compressed_first = topk_indices_cmp.shape[-1] > 0
-        flat_idxs, flat_tlen, _, _ = thd_layout_kernels.build_attention_indices(
+        cu_seqlens_q_unpadded = (
+            self._extract_unpadded_cu_seqlens_q(packed_seq_params)
+            if (self.training and torch.is_grad_enabled())
+            else None
+        )
+        flat_idxs, flat_tlen, _, q_padding_mask = thd_layout_kernels.build_attention_indices(
             cu_seqlens_q,
             0,
             total_q,
@@ -2938,9 +3126,12 @@ class CompressedSparseAttention(MegatronModule):
             compressed_base=compressed_base,
             compressed_rows=compressed_rows,
             compressed_is_sequence_major=True,
+            cu_seqlens_unpadded=cu_seqlens_q_unpadded,
             output_alignment=get_flash_mla_topk_alignment(),
         )
         if compressed_first:
+            if q_padding_mask is not None:
+                flat_idxs.masked_fill_(q_padding_mask.unsqueeze(-1), -1)
             flat_idxs, flat_tlen = _compact_flat_topk_idxs(flat_idxs)
         output = csa_sparse_attn(
             query,
@@ -2951,6 +3142,7 @@ class CompressedSparseAttention(MegatronModule):
             topk_length=flat_tlen,
             is_thd=True,
             out_rope=out_rope,
+            q_padding_mask=q_padding_mask,
         )
         return output.unsqueeze(1)
 
@@ -3024,14 +3216,16 @@ class CompressedSparseAttention(MegatronModule):
         # indexer KL loss and handled safely by sparse-attention backward.
         # Only pass when they actually differ (by reference or storage) to avoid
         # unnecessary mask computation inside the fused kernel.
-        cu_seqlens_q_unpadded = None
-        if (
-            packed_seq_params.cu_seqlens_q is not None
-            and packed_seq_params.cu_seqlens_q_padded is not None
-            and packed_seq_params.cu_seqlens_q.data_ptr()
-            != packed_seq_params.cu_seqlens_q_padded.data_ptr()
-        ):
-            cu_seqlens_q_unpadded = packed_seq_params.cu_seqlens_q
+        cu_seqlens_q_unpadded = self._extract_unpadded_cu_seqlens_q(packed_seq_params)
+        topk_override_fn = (
+            (
+                lambda nat: self._resolve_replayed_topk(
+                    num_rows=total_q, device=x.device, natural_topk=nat
+                )
+            )
+            if self.replay_compressed_selection is not None
+            else None
+        )
 
         output, indexer_loss = fused_csa_indexer_sparse_attn(
             query,
@@ -3062,6 +3256,7 @@ class CompressedSparseAttention(MegatronModule):
             thd_window_size=self.window_size,
             thd_compressed_is_sequence_major=True,
             out_rope=out_rope,
+            topk_override_fn=topk_override_fn,
         )
 
         if indexer_loss_coeff > 0:
@@ -3170,11 +3365,10 @@ class CompressedSparseAttention(MegatronModule):
             need_indexer_loss_rs_edges = (
                 training_with_grad and indexer_loss_coeff > 0 and self.use_fused_kernels
             )
-            replay_selection = self.replay_compressed_selection
-            replayed_cp_topk = (
-                replay_selection(None)
-                if (indexer is not None and indexer_loss_coeff <= 0 and replay_selection is not None)
-                else None
+            replayed_cp_topk, _ = self._resolve_replayed_topk(
+                num_rows=l_local,
+                device=x.device,
+                allow_skip_indexer=not (training_with_grad and indexer_loss_coeff > 0),
             )
 
             if indexer is not None and replayed_cp_topk is not None:
@@ -3256,11 +3450,6 @@ class CompressedSparseAttention(MegatronModule):
             )
             nvtx_range_pop("dsv4_cp_attention_kv_compressor")
             if indexer is not None and replayed_cp_topk is not None:
-                if replayed_cp_topk.shape != (l_local, indexer.index_topk):
-                    raise ValueError(
-                        f"Invalid CP indexer replay shape {tuple(replayed_cp_topk.shape)}, "
-                        f"expected {(l_local, indexer.index_topk)}"
-                    )
                 has_compressed_candidates = (
                     int(indexer.index_topk) > 0
                     and seq_to_rank_row is not None
@@ -3268,7 +3457,7 @@ class CompressedSparseAttention(MegatronModule):
                     and int(max_seqlen_q) // int(ratio) > 0
                 )
                 if has_compressed_candidates:
-                    compressed_topk = replayed_cp_topk.to(device=x.device, dtype=torch.int32)
+                    compressed_topk = replayed_cp_topk
                 compressed_kv_rank_major = gather_from_sequence_parallel_region(
                     compressed_kv_local.squeeze(1), group=cp_group
                 )
@@ -3522,8 +3711,21 @@ class CompressedSparseAttention(MegatronModule):
                             logical_indexer_layout=indexer_layout,
                         )
                     )
-                if self.replay_compressed_selection is not None:
-                    compressed_topk = self.replay_compressed_selection(compressed_topk)
+                if compressed_topk is not None:
+                    compressed_topk, was_replaced = self._resolve_replayed_topk(
+                        num_rows=l_local,
+                        device=x.device,
+                        natural_topk=compressed_topk,
+                    )
+                    if was_replaced:
+                        compact_indexer_predict = None
+                elif self.replay_compressed_selection is not None:
+                    empty_natural = torch.full(
+                        (l_local, indexer.index_topk), -1, dtype=torch.int32, device=x.device
+                    )
+                    self._resolve_replayed_topk(
+                        num_rows=l_local, device=x.device, natural_topk=empty_natural
+                    )
                 nvtx_range_pop("dsv4_cp_indexer_topk")
 
                 nvtx_range_pop("indexer_total")
@@ -3563,15 +3765,15 @@ class CompressedSparseAttention(MegatronModule):
             if compressed_topk is not None
             else (max_seqlen_q // ratio if ratio > 1 else 0)
         )
-        cu_seqlens_q_unpadded = None
-        if (
-            use_indexer_loss
-            and packed_seq_params.cu_seqlens_q is not None
-            and packed_seq_params.cu_seqlens_q_padded is not None
-            and packed_seq_params.cu_seqlens_q.data_ptr()
-            != packed_seq_params.cu_seqlens_q_padded.data_ptr()
-        ):
-            cu_seqlens_q_unpadded = packed_seq_params.cu_seqlens_q
+        cu_seqlens_q_unpadded = (
+            self._extract_unpadded_cu_seqlens_q(packed_seq_params) if training_with_grad else None
+        )
+        # Keep [compressed_ids, window_ids] ordering whenever compressed_topk is
+        # present (even when indexer_loss_coeff == 0) so FlashMLA accumulates
+        # online softmax in the exact same order across SGLang, CP=1, and CP>1.
+        compressed_first = use_indexer_loss or (
+            compressed_topk is not None and compressed_width > 0
+        )
         # Lower the logical ids into two physical spaces: indexer_topk_rank_major
         # addresses the rank-major compressed buffers without kv_full_thd's
         # compressed base, while topk_idxs addresses final rows in kv_full_thd.
@@ -3588,7 +3790,7 @@ class CompressedSparseAttention(MegatronModule):
                 compressed_topk,
                 cu_seqlens_compressed=cu_seqlens_compressed,
                 seq_to_rank_row=seq_to_rank_row,
-                for_indexer_loss=use_indexer_loss,
+                for_indexer_loss=compressed_first,
                 compressed_rows=compressed_kv_rank_major.shape[0],
                 cu_seqlens_unpadded=cu_seqlens_q_unpadded,
                 output_alignment=(get_flash_mla_topk_alignment() if self.use_fused_kernels else 1),
@@ -3671,6 +3873,11 @@ class CompressedSparseAttention(MegatronModule):
             return output.unsqueeze(1)
 
         # ---- Step 7b: sparse attention path ----------------------------------
+        if compressed_first:
+            if q_padding_mask is not None:
+                topk_idxs.masked_fill_(q_padding_mask.unsqueeze(-1), -1)
+            if self.use_fused_kernels:
+                topk_idxs, topk_length = _compact_flat_topk_idxs(topk_idxs)
         if self.use_fused_kernels:
             output = csa_sparse_attn(
                 query,
@@ -3682,11 +3889,16 @@ class CompressedSparseAttention(MegatronModule):
                 is_thd=True,
                 kv_reconstruction_parts=kv_reconstruction_parts,
                 out_rope=fused_out_rope,
+                q_padding_mask=q_padding_mask,
             )
         else:
+            if q_padding_mask is not None:
+                topk_idxs = topk_idxs.masked_fill(q_padding_mask.unsqueeze(-1), -1)
             output = unfused_compressed_sparse_attn(
                 query, kv_full_thd, self.attn_sink.float(), topk_idxs, self.softmax_scale
             )
+            if q_padding_mask is not None:
+                output = output.masked_fill(q_padding_mask.unsqueeze(-1), 0)
         if fused_out_rope is None:
             flat_shape = output.shape
             output = out_rope.apply(output.reshape(l_local, np_local, -1)).reshape(flat_shape)
@@ -3770,11 +3982,21 @@ class CompressedSparseAttention(MegatronModule):
         has_indexer = (
             self.compress_ratio > 1 and n_compressed_total > 0 and self.indexer is not None
         )
+        indexer_loss_coeff = self.config.dsa_indexer_loss_coeff or 0.0
+        use_indexer_loss = is_training and indexer_loss_coeff > 0
 
-        replay_selection = self.replay_compressed_selection
-        replayed_topk = replay_selection(None) if replay_selection is not None else None
-        if replayed_topk is not None and replayed_topk.shape != (total_q, self.indexer.index_topk):
-            raise ValueError(f"Invalid packed indexer replay shape {replayed_topk.shape}")
+        replayed_topk, replayed_stage1 = self._resolve_replayed_topk(
+            num_rows=total_q,
+            device=x.device,
+            allow_skip_indexer=not use_indexer_loss,
+        )
+        if not has_indexer and self.indexer is not None and not replayed_stage1:
+            empty_natural = torch.full(
+                (total_q, self.indexer.index_topk), -1, dtype=torch.int32, device=x.device
+            )
+            self._resolve_replayed_topk(
+                num_rows=total_q, device=x.device, natural_topk=empty_natural
+            )
         indexer_loss = None
         out_rope = _OutputInverseRope(
             self, x.dtype, rope_seqlen=max_seqlen_kv, packed_seq=True, cu_seqlens_q=cu_seqlens_kv
@@ -3822,8 +4044,16 @@ class CompressedSparseAttention(MegatronModule):
             )
             if has_indexer and replayed_topk is not None:
                 output = self._attend_selected_thd(
-                    query, kv_full_thd, compressed_base, compressed_rows, total_q,
-                    cu_seqlens_q, cu_seqlens_compressed, replayed_topk, fused_out_rope,
+                    query,
+                    kv_full_thd,
+                    compressed_base,
+                    compressed_rows,
+                    total_q,
+                    cu_seqlens_q,
+                    cu_seqlens_compressed,
+                    replayed_topk,
+                    fused_out_rope,
+                    packed_seq_params=packed_seq_params,
                 )
             elif has_indexer and is_training:
                 output, indexer_loss = self._forward_fused_indexer_training_thd(

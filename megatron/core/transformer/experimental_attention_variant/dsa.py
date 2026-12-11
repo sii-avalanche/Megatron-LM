@@ -1,6 +1,8 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import copy
+import functools
+import logging
 import math
 from dataclasses import dataclass
 from typing import Optional, Tuple, Union
@@ -28,7 +30,9 @@ from megatron.core.transformer.experimental_attention_variant.dsa_topk import se
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.utils import get_pg_size
+from megatron.core.utils import get_pg_size, log_single_rank
+
+logger = logging.getLogger(__name__)
 
 try:
     from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
@@ -257,20 +261,30 @@ def _validate_nonpacked_cp_uniform_length(
         )
 
 
-_HADAMARD_CACHE: dict[tuple[int, torch.device, torch.dtype], torch.Tensor] = {}
+_HADAMARD_SCALED_FP32_CACHE: dict[tuple[int, torch.device], torch.Tensor] = {}
 
 
-def _get_hadamard_matrix(dim: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-    key = (dim, device, dtype)
-    mat = _HADAMARD_CACHE.get(key)
+@functools.lru_cache(maxsize=1)
+def _warn_hadamard_fallback_once() -> None:
+    log_single_rank(
+        logger,
+        logging.WARNING,
+        "fast_hadamard_transform is not installed; falling back to single-rounding FP32 "
+        "Hadamard matrix multiplication in rotate_activation.",
+    )
+
+
+def _get_scaled_hadamard_matrix_fp32(dim: int, device: torch.device) -> torch.Tensor:
+    key = (dim, device)
+    mat = _HADAMARD_SCALED_FP32_CACHE.get(key)
     if mat is None:
         if dim <= 0 or (dim & (dim - 1)) != 0:
             raise ValueError(f"Hadamard rotation requires a power-of-two dimension, got {dim}")
         h = torch.tensor([[1.0]], dtype=torch.float32, device=device)
         while h.shape[0] < dim:
             h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
-        mat = h.to(dtype=dtype).contiguous()
-        _HADAMARD_CACHE[key] = mat
+        mat = (h * (dim**-0.5)).contiguous()
+        _HADAMARD_SCALED_FP32_CACHE[key] = mat
     return mat
 
 
@@ -292,8 +306,9 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
     scale = hidden_size**-0.5
     if hadamard_transform is not None:
         return hadamard_transform(x, scale=scale)
-    h_mat = _get_hadamard_matrix(hidden_size, x.device, x.dtype)
-    return (torch.nn.functional.linear(x, h_mat).float() * scale).to(x.dtype)
+    _warn_hadamard_fallback_once()
+    h_scaled_fp32 = _get_scaled_hadamard_matrix_fp32(hidden_size, x.device)
+    return torch.nn.functional.linear(x.float(), h_scaled_fp32).to(x.dtype)
 
 
 class DSAIndexerLossLoggingHelper:

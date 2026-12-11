@@ -4,56 +4,7 @@
 
 from __future__ import annotations
 
-import inspect
 import logging
-from typing import Callable, Optional
-
-import torch
-from torch import Tensor
-
-
-def load_flash_mla_sparse_fwd() -> Callable[..., tuple]:
-    """Import ``flash_mla_sparse_fwd`` and adapt ``sgl-flash-mla`` signature on SM90."""
-    try:
-        from flash_mla import flash_mla_sparse_fwd as _fwd
-    except ImportError as e:
-        raise ImportError(
-            "FlashMLA is required for DSA sparse attention forward. "
-            "Install from https://github.com/deepseek-ai/FlashMLA/tree/nv_dev "
-            "so that `from flash_mla import flash_mla_sparse_fwd` succeeds."
-        ) from e
-
-    sig_params = inspect.signature(_fwd).parameters
-    if "use_legacy" in sig_params and "indexer_topk" not in sig_params:
-
-        def _adapted_flash_mla_sparse_fwd(
-            q: Tensor,
-            kv: Tensor,
-            indices: Tensor,
-            softmax_scale: float,
-            d_v: int = 512,
-            attn_sink: Optional[Tensor] = None,
-            topk_length: Optional[Tensor] = None,
-            indexer_topk: int = 0,
-        ):
-            if indexer_topk > 0:
-                raise NotImplementedError(
-                    "Installed sgl-flash-mla flash_mla_sparse_fwd does not support indexer_topk > 0"
-                )
-            use_legacy = q.is_cuda and torch.cuda.get_device_capability(q.device)[0] < 10
-            return _fwd(
-                q,
-                kv,
-                indices,
-                softmax_scale,
-                d_v=d_v,
-                attn_sink=attn_sink,
-                topk_length=topk_length,
-                use_legacy=use_legacy,
-            )
-
-        return _adapted_flash_mla_sparse_fwd
-    return _fwd
 
 # Verified defect in the fused indexer kernel package (measured on GB200 with
 # cudnn-frontend 1.26.0; no known-good version demonstrated yet): a fused top-k
