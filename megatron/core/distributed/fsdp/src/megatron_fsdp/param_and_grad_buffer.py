@@ -1296,6 +1296,7 @@ class DataParallelBuffer:
         dtype: Optional[torch.dtype] = None,
         set_param_data: bool = False,
         strict_assignments: bool = True,
+        zero_on_first_fetch: bool = False,
     ) -> Bucket:
         """
         Fetch a communication buffer for data-parallel operations. If the buffer
@@ -1316,6 +1317,11 @@ class DataParallelBuffer:
                 for the bucket ID when using double-buffer allocators.
                 Otherwise, warn the user that a different buffer will
                 be assigned to support the bucket.
+            zero_on_first_fetch (bool):
+                If True and this buffer uses temporarily-allocated distributed
+                bucket storage, zero the temporary storage once per allocation
+                lifecycle so recycled pool buffers never leak stale gradients
+                for skipped parameters.
 
         Returns:
             Bucket: The communication buffer for the specified data type.
@@ -1337,6 +1343,9 @@ class DataParallelBuffer:
             bucket = self.allocate_bucket_storage(
                 dtype=dtype, device=self.device, strict_assignments=strict_assignments
             )
+            if zero_on_first_fetch and self.is_data_distributed and not self._bucket_zeroed:
+                bucket.data.zero_()
+                self._bucket_zeroed = True
 
         # Need to set parameter data after resize model weight buffer data-storage.
         if set_param_data:
@@ -1454,11 +1463,15 @@ class DataParallelBuffer:
             bucket.data.detach().copy_(init_values.flatten())
         return bucket
 
+    def reset_bucket_zeroed(self):
+        """Reset temporary bucket zero-tracking state for the next backward iteration."""
+        self._bucket_zeroed = False
+
     def free_bucket_storage(self):
         """
         Release the storage of a temporarily-allocated communication bucket.
         """
-        self._bucket_zeroed = False
+        self.reset_bucket_zeroed()
         self.temporary_bucket_allocator.free(self.bucket_index.bucket_id)
 
     def reset_param_main_grad(self):
@@ -3183,12 +3196,10 @@ class ParamAndGradBuffer:
                     # support un-sharded gradient accumulation at high precision.
                     bucket = gbuf.fetch_bucket(
                         dtype=(
-                            self.mp_policy.grad_comm_dtype if p._gbuf.is_data_distributed else None
-                        )
+                            self.mp_policy.grad_comm_dtype if gbuf.is_data_distributed else None
+                        ),
+                        zero_on_first_fetch=True,
                     )
-                    if p._gbuf.is_data_distributed and not gbuf._bucket_zeroed:
-                        bucket.data.zero_()
-                        gbuf._bucket_zeroed = True
                     # View it as p.shape so you can insert the param.grad into
                     # the bucket seamlessly.
                     return gbuf.get_item_from_bucket(bucket, item_id).view(
@@ -3298,8 +3309,23 @@ class ParamAndGradBuffer:
         for group in self.parameter_groups:
             if group.main_grad_buffer:
                 group.main_grad_buffer.data.zero_()
+                if not self.ddp_config.megatron_fsdp_cuda_graph_mode:
+                    group.main_grad_buffer.free_bucket_storage()
+                    group.main_grad_buffer.reset_param_main_grad()
+                else:
+                    group.main_grad_buffer.reset_bucket_zeroed()
             if group.hfsdp_helper_gbuf:
                 group.hfsdp_helper_gbuf.data.zero_()
+                if not self.ddp_config.megatron_fsdp_cuda_graph_mode:
+                    group.hfsdp_helper_gbuf.free_bucket_storage()
+                    group.hfsdp_helper_gbuf.reset_param_main_grad()
+                else:
+                    group.hfsdp_helper_gbuf.reset_bucket_zeroed()
+            if getattr(group, "hsdp_comm_gbuf", None):
+                if not self.ddp_config.megatron_fsdp_cuda_graph_mode:
+                    group.hsdp_comm_gbuf.free_bucket_storage()
+                else:
+                    group.hsdp_comm_gbuf.reset_bucket_zeroed()
 
     def _init_distributed_params(self):
         """
@@ -4122,23 +4148,27 @@ class GradReducePipeline:
         # DP-Shard Gradient Reduction
         # 1) PyTorch's ProcessGroupNCCL coalescing manager fuses all collectives in
         #    `bucket_group` using the first collective's ReduceOp, silently dropping
-        #    `_make_nccl_premul_sum(scaling_factor)` on subsequent FP32 buckets when an
-        #    earlier bucket in the same FSDP unit (e.g. BF16 weights) uses `ReduceOp.SUM`.
+        #    `_make_nccl_premul_sum(scaling_factor)` when buckets in the same FSDP unit
+        #    have heterogeneous ReduceOps or scaling factors (e.g. mixed BF16 + FP32 buckets).
+        #    Allow coalesced `premul_sum` whenever every bucket in `bucket_group` supports
+        #    `premul_sum` and shares an identical scaling factor.
         # 2) All CUDA allocations (`allocate_bucket_storage`) and pre-scaling kernels
         #    (`grad_data.mul_`) MUST run BEFORE `_coalescing_manager(dp_group)` opens an
         #    active NCCL group (`ncclGroupStart`..`ncclGroupEnd`), as launching non-NCCL
         #    CUDA kernels/allocations mid-group corrupts NVLS + `expandable_segments` VMM.
-        allow_coalesced_premul_sum = len(bucket_group) == 1
         dp_group = self.get_fsdp_buffer(bucket_group[0]).data_parallel_group
         with torch.cuda.stream(reduce_scatter_stream):
-            prepared_buckets = []
+            fetched_buckets = []
             for bucket_id in bucket_group:
                 # Get the DP-Shard gradient buffer associated with this bucket ID.
                 gbuf = self.get_fsdp_buffer(bucket_id)
 
                 # Get the unreduced gradients associated with the gradient buffer.
+                # Pass `zero_on_first_fetch=True` so buckets whose parameters skipped
+                # `p.get_main_grad()` (e.g., 0-token routed experts) are also zeroed.
                 unreduced_grad_bucket = gbuf.fetch_bucket(
-                    dtype=mp_policy.grad_comm_dtype if gbuf.is_data_distributed else None
+                    dtype=mp_policy.grad_comm_dtype if gbuf.is_data_distributed else None,
+                    zero_on_first_fetch=True,
                 )
                 # NOTE(@cspades): `no_shard` or `optim`
                 # Un-sharded gradient buffers accumulate un-reduced gradients locally
@@ -4157,7 +4187,29 @@ class GradReducePipeline:
                         init_values=unreduced_grad_bucket.data,
                     )
                 unreduced_grad = unreduced_grad_bucket.data
+                fetched_buckets.append(
+                    (
+                        bucket_id,
+                        gbuf,
+                        unreduced_grad_bucket,
+                        unreduced_grad,
+                        custom_grad_comm_dtype,
+                    )
+                )
 
+            allow_coalesced_premul_sum = _can_coalesce_premul_sum(
+                [(gbuf.gradient_scaling_factor, unreduced_grad.dtype) for _, gbuf, _, unreduced_grad, _ in fetched_buckets],
+                ddp_config,
+            )
+
+            prepared_buckets = []
+            for (
+                bucket_id,
+                gbuf,
+                unreduced_grad_bucket,
+                unreduced_grad,
+                custom_grad_comm_dtype,
+            ) in fetched_buckets:
                 # Pre-scale unsharded bucket gradient and prepare the ReduceOp BEFORE ncclGroupStart.
                 scaling_factor = gbuf.gradient_scaling_factor
                 reduce_op = gradient_reduce_preprocessing(
@@ -4847,6 +4899,37 @@ class AllGatherPipeline:
             param_gather_event,
             mark_bucket_ready_to_use,
         )
+
+
+def _supports_nccl_premul_sum(
+    scaling_factor: Optional[float], grad_dtype: torch.dtype, ddp_config
+) -> bool:
+    """Return True when a single gradient bucket is eligible for fused NCCL premul_sum."""
+    return (
+        scaling_factor is not None
+        and not ddp_config.average_in_collective
+        and bool(ddp_config.gradient_reduce_div_fusion)
+        and grad_dtype != torch.bfloat16
+    )
+
+
+def _can_coalesce_premul_sum(
+    bucket_specs: List[Tuple[Optional[float], torch.dtype]], ddp_config
+) -> bool:
+    """Return True when a coalesced NCCL group can safely use fused premul_sum.
+
+    PyTorch's ProcessGroupNCCL coalescing manager applies the first collective's
+    ReduceOp across the entire coalesced group. Fused ``premul_sum`` is safe for
+    a multi-bucket group iff every bucket in the group supports ``premul_sum``
+    and shares an identical ``scaling_factor``.
+    """
+    if len(bucket_specs) <= 1:
+        return True
+    if not all(
+        _supports_nccl_premul_sum(scale, dtype, ddp_config) for scale, dtype in bucket_specs
+    ):
+        return False
+    return len({scale for scale, _ in bucket_specs}) <= 1
 
 
 @torch.no_grad()

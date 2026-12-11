@@ -95,14 +95,18 @@ class ModelParallelConfig:
     hybrid_context_parallel: bool = False
     """Deprecated. Use ``dynamic_context_parallel`` instead."""
 
-    sequence_packing_scheduler: Optional[
-        Literal['dp_balanced', 'default_dynamic_cp', 'external']
-    ] = None
+    sequence_packing_scheduler: Optional[Literal['dp_balanced', 'default_dynamic_cp']] = None
     """
     Scheduler for sequence packing and dynamic context parallel.
     dp_balanced: DP-balanced scheduler for sequence packing.
     default_dynamic_cp: Dynamic-CP scheduler for packed sequence balancing.
-    external: Pre-packed THD inputs and PackedSeqParams are supplied by an external framework.
+    """
+
+    external_sequence_packing: bool = False
+    """
+    If true, pre-packed THD inputs and PackedSeqParams are supplied by an external
+    framework rather than Megatron's internal data-iterator sequence packing scheduler.
+    Mutually exclusive with ``sequence_packing_scheduler``.
     """
 
     pad_packed_seq_alignment: Optional[Union[int, Literal["max"]]] = field(
@@ -511,6 +515,10 @@ class ModelParallelConfig:
             self.dynamic_context_parallel = True
 
         if self.dynamic_context_parallel:
+            if self.external_sequence_packing:
+                raise ValueError(
+                    "external_sequence_packing cannot be combined with dynamic_context_parallel."
+                )
             if self.sequence_packing_scheduler is None:
                 self.sequence_packing_scheduler = 'default_dynamic_cp'
             if self.sequence_packing_scheduler != 'default_dynamic_cp':
@@ -524,6 +532,11 @@ class ModelParallelConfig:
                     f"min_dynamic_context_parallel_size must be >= 1, "
                     f"got {self.min_dynamic_context_parallel_size}"
                 )
+
+        if self.external_sequence_packing and self.sequence_packing_scheduler is not None:
+            raise ValueError(
+                "external_sequence_packing cannot be combined with sequence_packing_scheduler."
+            )
 
         if self.thd_tail_padding_policy not in (None, "append_dummy_seq", "extend_last"):
             raise ValueError(

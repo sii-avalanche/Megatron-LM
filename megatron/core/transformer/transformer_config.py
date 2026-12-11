@@ -460,6 +460,16 @@ class TransformerConfig(ModelParallelConfig):
     static-composition behavior."""
 
     @property
+    def uses_thd_sequence_packing(self) -> bool:
+        """Whether THD packed-sequence inputs are enabled (internal scheduler or external)."""
+        return self.sequence_packing_scheduler is not None or self.external_sequence_packing
+
+    @property
+    def uses_internal_packing_scheduler(self) -> bool:
+        """Whether Megatron's built-in data-iterator sequence packing scheduler is enabled."""
+        return self.sequence_packing_scheduler is not None
+
+    @property
     def dsa_cp_balance_indexer_graph_dynamic_packs(self) -> bool:
         """Whether CUDA-graphed balanced DSA routing supports varying pack compositions.
 
@@ -1740,11 +1750,11 @@ class TransformerConfig(ModelParallelConfig):
         if self.cp_partition_mode == "contiguous" and (
             self.context_parallel_size > 1 or self.dynamic_context_parallel
         ):
-            if self.sequence_packing_scheduler is None:
+            if not self.uses_thd_sequence_packing:
                 raise ValueError(
                     "cp_partition_mode='contiguous' with context parallelism requires THD "
-                    "inputs from a sequence_packing_scheduler (use 'external' when pre-packed "
-                    "THD inputs are supplied externally); BSHD inputs are not supported. "
+                    "inputs from sequence_packing_scheduler or external_sequence_packing=True; "
+                    "BSHD inputs are not supported. "
                     "The legacy non-scheduler CP batch slicing path only supports zigzag layout."
                 )
             if (
@@ -3142,6 +3152,17 @@ class TransformerConfig(ModelParallelConfig):
                 "Expert bias for aux-loss-free routing only supports 'sigmoid', 'sqrtsoftplus', "
                 "and 'softmax' score functions."
             )
+        if (
+            self.moe_router_enable_expert_bias
+            and self.moe_router_score_function == "softmax"
+            and self.moe_router_fusion
+        ):
+            log_single_rank(
+                logger,
+                logging.WARNING,
+                "TE fused_topk_with_score_function does not support expert_bias with "
+                "moe_router_score_function='softmax'; falling back to unfused PyTorch top-k routing.",
+            )
 
         if self.moe_n_hash_layers > 0:
             assert (
@@ -3514,7 +3535,7 @@ class TransformerConfig(ModelParallelConfig):
         # module-local THD CP layout conversion.)
         if (
             (self.context_parallel_size > 1 or self.dynamic_context_parallel)
-            and self.sequence_packing_scheduler is not None
+            and self.uses_thd_sequence_packing
             and graph_captures_attention
             and cp_layout_conversion_required
         ):
@@ -4009,7 +4030,7 @@ class TransformerConfig(ModelParallelConfig):
             ), "Batch invariant mode only supports FlashAttention"
 
         if self.cuda_graph_impl != "none" and (
-            self.sequence_packing_scheduler is not None or self.dynamic_context_parallel
+            self.uses_thd_sequence_packing or self.dynamic_context_parallel
         ):
             if self.thd_max_packed_sequences is None:
                 raise ValueError("THD CUDA Graph requires --thd-max-packed-sequences to be set.")
@@ -4027,20 +4048,20 @@ class TransformerConfig(ModelParallelConfig):
 
         # 'extend_last' THD tail padding with context parallelism requires the
         # global metadata to be extended before CP slicing, which only the
-        # sequence-packing scheduler path performs. Restrict this combination.
+        # sequence-packing THD path performs. Restrict this combination.
         if (
-            self.sequence_packing_scheduler is None
+            not self.uses_thd_sequence_packing
             and self.pad_packed_seq_alignment is not None
             and (self.thd_tail_padding_policy or 'append_dummy_seq') == 'extend_last'
             and (self.context_parallel_size > 1 or self.dynamic_context_parallel)
         ):
             raise ValueError(
                 "thd_tail_padding_policy='extend_last' with context parallelism is only "
-                "supported together with a sequence_packing_scheduler. Either enable a "
-                "sequence_packing_scheduler, or use thd_tail_padding_policy='append_dummy_seq'."
+                "supported together with sequence_packing_scheduler or external_sequence_packing. "
+                "Either enable sequence packing, or use thd_tail_padding_policy='append_dummy_seq'."
             )
 
-        if self.sequence_packing_scheduler not in (None, 'external'):
+        if self.uses_thd_sequence_packing:
             # Check TE version.
             if not HAVE_PACKAGING:
                 raise ImportError(

@@ -602,7 +602,10 @@ class GraphableMegatronModule(MegatronModule):
     def _is_thd_cuda_graph(self):
         """Check if THD format with CUDA Graph is being used."""
         return (
-            getattr(self.config, 'sequence_packing_scheduler', None) is not None
+            (
+                getattr(self.config, 'sequence_packing_scheduler', None) is not None
+                or getattr(self.config, 'external_sequence_packing', False)
+            )
             and self.config.cuda_graph_impl != "none"
         )
 

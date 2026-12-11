@@ -89,7 +89,6 @@ class FullyShardedDataParallel(_BaseDataParallel):
             # Other non-parallel modules
             "IdentityOp",
             "TopKRouter",
-            "HyperConnectionModule",
         },
     }
 
@@ -320,17 +319,25 @@ class FullyShardedDataParallel(_BaseDataParallel):
 
         return None
 
-    def _annotate_tensor_parallelism(self, root_module: nn.Module) -> None:
+    def _annotate_tensor_parallelism(
+        self, root_module: nn.Module, inherited_parallelism: Optional[str] = None
+    ) -> None:
         """Annotate parameters under root_module with inferred tensor-parallel metadata.
 
         Each parameter that can be classified will get a `_tensor_parallel_mode` attribute
-        set to one of: "column", "row", or "replicated".
+        set to one of: "column", "row", or "replicated". If an ancestor module explicitly
+        sets ``tensor_model_parallel = False``, unannotated child modules (e.g. plain
+        ``nn.Linear`` submodules) inherit ``"replicated"``.
         """
-        for submodule in root_module.modules():
-            for name, param in submodule.named_parameters(recurse=False):
-                detected_type = self._detect_parallelism_type(name, submodule)
-                if detected_type is not None:
-                    setattr(param, "_tensor_parallel_mode", detected_type)
+        module_parallelism = inherited_parallelism
+        if hasattr(root_module, "tensor_model_parallel") and not root_module.tensor_model_parallel:
+            module_parallelism = "replicated"
+        for name, param in root_module.named_parameters(recurse=False):
+            detected_type = self._detect_parallelism_type(name, root_module) or module_parallelism
+            if detected_type is not None:
+                setattr(param, "_tensor_parallel_mode", detected_type)
+        for child in root_module.children():
+            self._annotate_tensor_parallelism(child, inherited_parallelism=module_parallelism)
 
     def _init_dist_index(self, pg_collection):
         """

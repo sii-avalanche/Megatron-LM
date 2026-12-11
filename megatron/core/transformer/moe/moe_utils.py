@@ -1,8 +1,9 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 import functools
+import logging
 import math
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -25,7 +26,9 @@ from megatron.core.transformer.moe.moe_logging import (
 )
 from megatron.core.transformer.moe.router_replay import RouterReplay
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.utils import deprecated, internal_api, is_te_min_version
+from megatron.core.utils import deprecated, internal_api, is_te_min_version, log_single_rank
+
+logger = logging.getLogger(__name__)
 
 if HAVE_TE:
     from megatron.core.extensions.transformer_engine import (
@@ -680,6 +683,38 @@ def pad_routing_map(routing_map: torch.Tensor, pad_multiple: int) -> torch.Tenso
     return routing_map
 
 
+@functools.lru_cache(maxsize=1)
+def _warn_unfused_biased_softmax_once() -> None:
+    log_single_rank(
+        logger,
+        logging.WARNING,
+        "TE fused_topk_with_score_function does not support expert_bias with "
+        "score_function='softmax'; falling back to unfused PyTorch top-k routing.",
+    )
+
+
+def _select_topk_with_optional_bias(
+    scores: torch.Tensor,
+    topk: int,
+    compute_topk_fn: Callable[
+        [torch.Tensor, int, Optional[int], Optional[int]], Tuple[torch.Tensor, torch.Tensor]
+    ],
+    num_groups: Optional[int] = None,
+    group_topk: Optional[int] = None,
+    expert_bias: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Select top-k experts (ranking with ``scores + expert_bias`` when provided) and
+    return the corresponding unbiased scores in floating-point routing precision."""
+    if expert_bias is not None:
+        compute_dtype = torch.float64 if scores.dtype == torch.float64 else torch.float32
+        unbiased_scores = scores.to(dtype=compute_dtype)
+        scores_for_routing = unbiased_scores + expert_bias.to(dtype=compute_dtype)
+        _, top_indices = compute_topk_fn(scores_for_routing, topk, num_groups, group_topk)
+        selected_scores = torch.gather(unbiased_scores, dim=1, index=top_indices)
+        return selected_scores, top_indices
+    return compute_topk_fn(scores, topk, num_groups, group_topk)
+
+
 def topk_routing_with_score_function(
     logits: torch.Tensor,
     topk: int,
@@ -735,26 +770,29 @@ def topk_routing_with_score_function(
     """
     assert logits.dim() == 2, f"Expected 2D logits [num_tokens, num_experts], got {logits.dim()}."
     num_tokens, num_experts = logits.shape
-    if fused and not (score_function == "softmax" and expert_bias is not None):
-        if not HAVE_TE or fused_topk_with_score_function is None:
-            raise ValueError(
-                "fused_topk_with_score_function is not available. Please install TE >= 2.6.0."
+    if fused:
+        if score_function == "softmax" and expert_bias is not None:
+            _warn_unfused_biased_softmax_once()
+        else:
+            if not HAVE_TE or fused_topk_with_score_function is None:
+                raise ValueError(
+                    "fused_topk_with_score_function is not available. Please install TE >= 2.6.0."
+                )
+            if score_function == "sqrtsoftplus" and not is_te_min_version("2.13.0"):
+                raise ValueError(
+                    "Fused sqrtsoftplus score function requires TE >= 2.13.0. "
+                    "Please upgrade Transformer Engine or disable moe_router_fusion."
+                )
+            return fused_topk_with_score_function(
+                logits=logits,
+                topk=topk,
+                use_pre_softmax=use_pre_softmax,
+                num_groups=num_groups,
+                group_topk=group_topk,
+                scaling_factor=scaling_factor,
+                score_function=score_function,
+                expert_bias=expert_bias,
             )
-        if score_function == "sqrtsoftplus" and not is_te_min_version("2.13.0"):
-            raise ValueError(
-                "Fused sqrtsoftplus score function requires TE >= 2.13.0. "
-                "Please upgrade Transformer Engine or disable moe_router_fusion."
-            )
-        return fused_topk_with_score_function(
-            logits=logits,
-            topk=topk,
-            use_pre_softmax=use_pre_softmax,
-            num_groups=num_groups,
-            group_topk=group_topk,
-            scaling_factor=scaling_factor,
-            score_function=score_function,
-            expert_bias=expert_bias,
-        )
 
     def _compute_topk(
         scores: torch.Tensor,
@@ -811,38 +849,34 @@ def topk_routing_with_score_function(
         return _compute_topk(scores, topk, num_groups=num_groups, group_topk=group_topk)
 
     # Precision notes:
-    # - Logits are converted to fp32 for score functions.
-    # - All the intermediate calculations are in fp32.
-    # - The final probs are casted to the same dtype as the logits.
+    # - Logits are converted to at least fp32 (or kept in fp64 when moe_router_dtype='fp64')
+    #   for score functions and optional expert_bias selection.
+    # - All intermediate calculations run in high precision (fp32/fp64).
+    # - Final probs are cast to logits.dtype (which is already fp32/fp64 when moe_router_dtype
+    #   is set in Router.gating(), or model activation dtype otherwise).
+    compute_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
     if score_function == "softmax":
         if use_pre_softmax:
-            scores = torch.softmax(logits, dim=-1, dtype=torch.float32)
-            if expert_bias is not None:
-                scores_for_routing = scores + expert_bias.float()
-                _, top_indices = compute_topk(scores_for_routing, topk, num_groups, group_topk)
-                scores = torch.gather(scores, dim=1, index=top_indices)
-                probs = scores / (scores.sum(dim=-1, keepdim=True) + 1e-20) if topk > 1 else scores
-            else:
-                probs, top_indices = compute_topk(scores, topk, num_groups, group_topk)
+            scores = torch.softmax(logits, dim=-1, dtype=compute_dtype)
+            probs, top_indices = _select_topk_with_optional_bias(
+                scores, topk, compute_topk, num_groups, group_topk, expert_bias
+            )
+            if expert_bias is not None and topk > 1:
+                probs = probs / (probs.sum(dim=-1, keepdim=True) + 1e-20)
         else:
-            if expert_bias is not None:
-                scores_for_routing = logits.float() + expert_bias.float()
-                _, top_indices = compute_topk(scores_for_routing, topk, num_groups, group_topk)
-                scores = torch.gather(logits.float(), dim=1, index=top_indices)
-            else:
-                scores, top_indices = compute_topk(logits, topk, num_groups, group_topk)
-            probs = torch.softmax(scores, dim=-1, dtype=torch.float32)
+            scores, top_indices = _select_topk_with_optional_bias(
+                logits, topk, compute_topk, num_groups, group_topk, expert_bias
+            )
+            probs = torch.softmax(scores, dim=-1, dtype=compute_dtype)
     elif score_function in ("sigmoid", "sqrtsoftplus"):
+        logits_hp = logits.to(dtype=compute_dtype)
         if score_function == "sigmoid":
-            scores = torch.sigmoid(logits.float())
+            scores = torch.sigmoid(logits_hp)
         else:
-            scores = torch.nn.functional.softplus(logits.float()).sqrt()
-        if expert_bias is not None:
-            scores_for_routing = scores + expert_bias.float()
-            _, top_indices = compute_topk(scores_for_routing, topk, num_groups, group_topk)
-            scores = torch.gather(scores, dim=1, index=top_indices)
-        else:
-            scores, top_indices = compute_topk(scores, topk, num_groups, group_topk)
+            scores = torch.nn.functional.softplus(logits_hp).sqrt()
+        scores, top_indices = _select_topk_with_optional_bias(
+            scores, topk, compute_topk, num_groups, group_topk, expert_bias
+        )
         probs = scores / (scores.sum(dim=-1, keepdim=True) + 1e-20) if topk > 1 else scores
     else:
         raise ValueError(f"Invalid score_function: {score_function}")

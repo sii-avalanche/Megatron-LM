@@ -232,8 +232,11 @@ class HyperConnectionModule(MegatronModule):
         layer_number: Current layer index for initialization
     """
 
+    tensor_model_parallel = False
+
     def __init__(self, config: TransformerConfig, layer_number: int):
         super().__init__(config)
+        self.tensor_model_parallel = False
         self.config = config
         self.layer_number = layer_number
         self.n = config.num_residual_streams
@@ -250,6 +253,7 @@ class HyperConnectionModule(MegatronModule):
         self.mapping_proj = nn.Linear(
             self.n * self.hidden_size, self.n * self.n + 2 * self.n, bias=False
         )
+        self.mapping_proj.tensor_model_parallel = False
 
         init_alpha = config.mhc_init_gating_factor
         # Learnable scaling factors (Eq. 5 in paper)

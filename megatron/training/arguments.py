@@ -1603,8 +1603,18 @@ def validate_args(args, defaults={}):
                     f'got {args.pad_packed_seq_alignment}.'
                 )
 
-    if args.cuda_graph_impl != "none" and (
+    if getattr(args, 'external_sequence_packing', False) and (
         args.sequence_packing_scheduler is not None or args.dynamic_context_parallel
+    ):
+        raise ValueError(
+            '--external-sequence-packing cannot be combined with '
+            '--sequence-packing-scheduler or --dynamic-context-parallel.'
+        )
+
+    if args.cuda_graph_impl != "none" and (
+        args.sequence_packing_scheduler is not None
+        or getattr(args, 'external_sequence_packing', False)
+        or args.dynamic_context_parallel
     ):
         if getattr(args, 'pad_packed_seq_alignment', None) is None:
             raise ValueError('THD CUDA Graph requires --pad-packed-seq-alignment to be set.')
@@ -1779,14 +1789,16 @@ def validate_args(args, defaults={}):
             #     ``default_dynamic_cp`` upstream (see the dynamic-cp block
             #     earlier in ``validate_args``).
             #   * Otherwise fall back to ``dp_balanced`` (static packing).
-            if args.sequence_packing_scheduler is None:
+            if args.sequence_packing_scheduler is None and not getattr(
+                args, 'external_sequence_packing', False
+            ):
                 args.sequence_packing_scheduler = 'dp_balanced'
 
     # Packed-sequence buffer-size check. Placed after all scheduler auto-select
     # logic (dynamic-cp and --use-varlen-dataset both set the scheduler above)
     # so it validates the final resolved scheduler; the varlen path picks its
     # default after the earlier generic validation has run.
-    if args.sequence_packing_scheduler not in (None, 'external'):
+    if args.sequence_packing_scheduler is not None:
         if args.sequence_packing_scheduler == 'dp_balanced':
             total_cp_ranks = args.context_parallel_size
         else:
