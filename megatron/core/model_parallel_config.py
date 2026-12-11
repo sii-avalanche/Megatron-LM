@@ -95,11 +95,14 @@ class ModelParallelConfig:
     hybrid_context_parallel: bool = False
     """Deprecated. Use ``dynamic_context_parallel`` instead."""
 
-    sequence_packing_scheduler: Optional[Literal['dp_balanced', 'default_dynamic_cp']] = None
+    sequence_packing_scheduler: Optional[
+        Literal['dp_balanced', 'default_dynamic_cp', 'external']
+    ] = None
     """
     Scheduler for sequence packing and dynamic context parallel.
     dp_balanced: DP-balanced scheduler for sequence packing.
     default_dynamic_cp: Dynamic-CP scheduler for packed sequence balancing.
+    external: Pre-packed THD inputs and PackedSeqParams are supplied by an external framework.
     """
 
     pad_packed_seq_alignment: Optional[Union[int, Literal["max"]]] = field(

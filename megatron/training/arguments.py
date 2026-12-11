@@ -1786,7 +1786,7 @@ def validate_args(args, defaults={}):
     # logic (dynamic-cp and --use-varlen-dataset both set the scheduler above)
     # so it validates the final resolved scheduler; the varlen path picks its
     # default after the earlier generic validation has run.
-    if args.sequence_packing_scheduler is not None:
+    if args.sequence_packing_scheduler not in (None, 'external'):
         if args.sequence_packing_scheduler == 'dp_balanced':
             total_cp_ranks = args.context_parallel_size
         else:

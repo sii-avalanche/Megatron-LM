@@ -90,7 +90,6 @@ class FullyShardedDataParallel(_BaseDataParallel):
             "IdentityOp",
             "TopKRouter",
             "HyperConnectionModule",
-            "IdentityHyperConnectionModule",
         },
     }
 

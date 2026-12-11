@@ -1740,13 +1740,11 @@ class TransformerConfig(ModelParallelConfig):
         if self.cp_partition_mode == "contiguous" and (
             self.context_parallel_size > 1 or self.dynamic_context_parallel
         ):
-            if (
-                self.sequence_packing_scheduler is None
-                and self.experimental_attention_variant != "dsv4_hybrid"
-            ):
+            if self.sequence_packing_scheduler is None:
                 raise ValueError(
                     "cp_partition_mode='contiguous' with context parallelism requires THD "
-                    "inputs from a sequence_packing_scheduler; BSHD inputs are not supported. "
+                    "inputs from a sequence_packing_scheduler (use 'external' when pre-packed "
+                    "THD inputs are supplied externally); BSHD inputs are not supported. "
                     "The legacy non-scheduler CP batch slicing path only supports zigzag layout."
                 )
             if (
@@ -4042,7 +4040,7 @@ class TransformerConfig(ModelParallelConfig):
                 "sequence_packing_scheduler, or use thd_tail_padding_policy='append_dummy_seq'."
             )
 
-        if self.sequence_packing_scheduler is not None:
+        if self.sequence_packing_scheduler not in (None, 'external'):
             # Check TE version.
             if not HAVE_PACKAGING:
                 raise ImportError(
